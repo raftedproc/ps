@@ -8,6 +8,10 @@ rust-version = "1.89"
 name = "branchctl"
 path = "src/main.rs"
 
+[[bin]]
+name = "mdb_pageserver"
+path = "src/pageserver.rs"
+
 [dependencies]
 anyhow = "=1.0.98"
 clap = { version = "=4.5.37", features = ["derive"] }
