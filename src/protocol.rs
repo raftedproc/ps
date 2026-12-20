@@ -11,6 +11,7 @@ pub const REQ_HEADER_LEN: usize = 44;
 pub const RESP_HEADER_LEN: usize = 20;
 pub const SPACE_META_LEN: usize = 265;
 pub const SPACE_LIST_ENTRY_LEN: usize = 276;
+pub const FRM_META_HEADER_LEN: usize = 261;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -22,6 +23,9 @@ pub enum PsOpCode {
     TimelineInfo = 5,
     ListSpaces = 6,
     SpaceMeta = 7,
+    PutFrm = 8,
+    ListFrms = 9,
+    Compact = 10,
 }
 
 impl PsOpCode {
@@ -34,6 +38,9 @@ impl PsOpCode {
             5 => Ok(Self::TimelineInfo),
             6 => Ok(Self::ListSpaces),
             7 => Ok(Self::SpaceMeta),
+            8 => Ok(Self::PutFrm),
+            9 => Ok(Self::ListFrms),
+            10 => Ok(Self::Compact),
             other => bail!("unknown pageserver opcode {other}"),
         }
     }
@@ -226,6 +233,36 @@ impl SpaceSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrmSnapshot {
+    pub rel_path: String,
+    pub deleted: bool,
+    pub data: Vec<u8>,
+}
+
+impl FrmSnapshot {
+    pub fn encode_header(&self) -> [u8; FRM_META_HEADER_LEN] {
+        let mut buf = [0u8; FRM_META_HEADER_LEN];
+        buf[0] = u8::from(self.deleted);
+        buf[1..5].copy_from_slice(&(self.data.len() as u32).to_le_bytes());
+        let bytes = self.rel_path.as_bytes();
+        let copy_len = bytes.len().min(PS_MAX_PATH_LEN - 1);
+        buf[5..5 + copy_len].copy_from_slice(&bytes[..copy_len]);
+        buf
+    }
+
+    pub fn decode_header(buf: &[u8; FRM_META_HEADER_LEN]) -> Result<(bool, u32, String)> {
+        let deleted = buf[0] != 0;
+        let frm_len = u32::from_le_bytes(buf[1..5].try_into().unwrap());
+        let path_slice = &buf[5..5 + PS_MAX_PATH_LEN];
+        let end = path_slice.iter().position(|&b| b == 0).unwrap_or(PS_MAX_PATH_LEN);
+        let rel_path = std::str::from_utf8(&path_slice[..end])
+            .context("invalid UTF-8 in PsFrmMetaHeader::rel_path")?
+            .to_owned();
+        Ok((deleted, frm_len, rel_path))
+    }
+}
+
 fn connect(socket: &Path) -> Result<UnixStream> {
     UnixStream::connect(socket).with_context(|| format!("connect to pageserver {}", socket.display()))
 }
@@ -379,4 +416,73 @@ pub fn list_spaces(
         });
     }
     Ok(spaces)
+}
+
+pub fn put_frm(
+    socket: &Path,
+    timeline_id: u64,
+    rel_path: &str,
+    deleted: bool,
+    lsn: u64,
+    frm_data: &[u8],
+) -> Result<u64> {
+    let mut stream = connect(socket)?;
+    let snap = FrmSnapshot {
+        rel_path: rel_path.to_owned(),
+        deleted,
+        data: frm_data.to_vec(),
+    };
+    let hdr_bytes = snap.encode_header();
+    let mut req = PsRequestHeader::new(PsOpCode::PutFrm, timeline_id);
+    req.lsn = lsn;
+    req.payload_len = (hdr_bytes.len() + frm_data.len()) as u32;
+    stream.write_all(&req.to_bytes())?;
+    stream.write_all(&hdr_bytes)?;
+    if !frm_data.is_empty() {
+        stream.write_all(frm_data)?;
+    }
+    let (resp, _) = read_response(&mut stream)?;
+    ensure!(PsStatus::from_u8(resp.status)? == PsStatus::Ok, "put_frm failed with status {}", resp.status);
+    Ok(resp.lsn)
+}
+
+pub fn list_frms(
+    socket: &Path,
+    timeline_id: u64,
+    req_lsn: u64,
+) -> Result<Vec<FrmSnapshot>> {
+    let mut stream = connect(socket)?;
+    let mut req = PsRequestHeader::new(PsOpCode::ListFrms, timeline_id);
+    req.lsn = req_lsn;
+    stream.write_all(&req.to_bytes())?;
+    let (resp, payload) = read_response(&mut stream)?;
+    ensure!(PsStatus::from_u8(resp.status)? == PsStatus::Ok, "list_frms failed with status {}", resp.status);
+    let mut offset = 0usize;
+    let mut frms = Vec::new();
+    while offset < payload.len() {
+        ensure!(offset + FRM_META_HEADER_LEN <= payload.len(), "truncated PsFrmMetaHeader");
+        let hdr_bytes: &[u8; FRM_META_HEADER_LEN] =
+            payload[offset..offset + FRM_META_HEADER_LEN].try_into().unwrap();
+        let (deleted, frm_len, rel_path) = FrmSnapshot::decode_header(hdr_bytes)?;
+        offset += FRM_META_HEADER_LEN;
+        let len = frm_len as usize;
+        ensure!(offset + len <= payload.len(), "truncated frm payload in list_frms");
+        let data = payload[offset..offset + len].to_vec();
+        offset += len;
+        frms.push(FrmSnapshot {
+            rel_path,
+            deleted,
+            data,
+        });
+    }
+    Ok(frms)
+}
+
+pub fn compact(socket: &Path, timeline_id: u64) -> Result<u64> {
+    let mut stream = connect(socket)?;
+    let req = PsRequestHeader::new(PsOpCode::Compact, timeline_id);
+    stream.write_all(&req.to_bytes())?;
+    let (resp, _) = read_response(&mut stream)?;
+    ensure!(PsStatus::from_u8(resp.status)? == PsStatus::Ok, "compact failed with status {}", resp.status);
+    Ok(resp.lsn)
 }

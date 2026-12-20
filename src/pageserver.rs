@@ -3,20 +3,20 @@ mod protocol;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use protocol::{
-    PS_MAGIC, PsOpCode, PsRequestHeader, PsResponseHeader, PsSpaceMetaPayload, PsStatus,
-    REQ_HEADER_LEN, SPACE_META_LEN, SpaceSnapshot,
+    FRM_META_HEADER_LEN, FrmSnapshot, PS_MAGIC, PsOpCode, PsRequestHeader, PsResponseHeader,
+    PsSpaceMetaPayload, PsStatus, REQ_HEADER_LEN, SPACE_META_LEN, SpaceSnapshot,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, IoSlice, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufWriter, ErrorKind, IoSlice, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 #[derive(Parser, Debug)]
-#[command(name = "mdb_pageserver", version, about = "InnoDB Page Server for MariaDB branching")]
+#[command(name = "mdb_pageserver", version, about = "InnoDB Page Server for MariaDB branching (MVP-2)")]
 struct Cli {
     #[arg(long)]
     socket: PathBuf,
@@ -26,14 +26,23 @@ struct Cli {
     user: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PageSlice {
+    wal_offset: u64,
+    len: u32,
+    is_delta: bool,
+    chain_depth: u8,
+}
+
 #[derive(Debug, Clone)]
 struct Timeline {
     ancestor_timeline_id: u64,
     ancestor_lsn: u64,
     max_lsn: u64,
     retain_lsns: Vec<u64>,
-    pages: BTreeMap<(u32, u32), BTreeMap<u64, Vec<u8>>>,
+    pages: BTreeMap<(u32, u32), BTreeMap<u64, PageSlice>>,
     space_meta: BTreeMap<u32, BTreeMap<u64, PsSpaceMetaPayload>>,
+    frm_meta: BTreeMap<String, BTreeMap<u64, FrmSnapshot>>,
 }
 
 impl Timeline {
@@ -45,19 +54,98 @@ impl Timeline {
             retain_lsns: Vec::new(),
             pages: BTreeMap::new(),
             space_meta: BTreeMap::new(),
+            frm_meta: BTreeMap::new(),
         }
     }
 }
 
+struct WalWriter {
+    writer: BufWriter<File>,
+    pos: u64,
+}
+
 struct PageStore {
     timelines: RwLock<BTreeMap<u64, Timeline>>,
-    wal: Mutex<BufWriter<File>>,
+    wal_writer: Mutex<WalWriter>,
+    wal_reader: File,
 }
 
 const WAL_MAGIC: u32 = 0x5053_574C; // "PSWL"
 const WAL_REC_PUT_PAGE: u8 = 1;
 const WAL_REC_BRANCH: u8 = 2;
 const WAL_REC_SPACE_META: u8 = 3;
+const WAL_REC_PUT_PAGE_DELTA: u8 = 4;
+const WAL_REC_FRM: u8 = 5;
+const MAX_DELTA_DEPTH: u8 = 8;
+
+fn normalize_rel_path(rel_path: &str) -> String {
+    let trimmed = rel_path.trim_start_matches(['.', '/']);
+    format!("./{trimmed}")
+}
+
+fn encode_page_delta(base: &[u8], new_page: &[u8]) -> Option<Vec<u8>> {
+    if base.len() != new_page.len() || new_page.is_empty() || new_page.len() > 65536 {
+        return None;
+    }
+    let page_len = new_page.len();
+    let mut delta = Vec::with_capacity(256);
+    delta.extend_from_slice(&(page_len as u32).to_le_bytes());
+
+    let mut i = 0usize;
+    while i < page_len {
+        if base[i] == new_page[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < page_len {
+            let mut same_run = 0usize;
+            while i + same_run < page_len
+                && base[i + same_run] == new_page[i + same_run]
+                && same_run < 8
+            {
+                same_run += 1;
+            }
+            if same_run >= 8 || (i - start) >= 32768 {
+                break;
+            }
+            i += same_run.max(1);
+        }
+        let chunk_len = i - start;
+        if start > u16::MAX as usize || chunk_len > u16::MAX as usize {
+            return None;
+        }
+        delta.extend_from_slice(&(start as u16).to_le_bytes());
+        delta.extend_from_slice(&(chunk_len as u16).to_le_bytes());
+        delta.extend_from_slice(&new_page[start..start + chunk_len]);
+        if delta.len() >= page_len / 2 {
+            return None;
+        }
+    }
+    Some(delta)
+}
+
+fn apply_page_delta(base: &mut Vec<u8>, delta: &[u8]) -> Result<()> {
+    ensure!(delta.len() >= 4, "truncated delta header");
+    let expected_len = u32::from_le_bytes(delta[0..4].try_into().unwrap()) as usize;
+    if base.len() != expected_len {
+        base.resize(expected_len, 0);
+    }
+    let mut off = 4usize;
+    while off < delta.len() {
+        ensure!(off + 4 <= delta.len(), "truncated delta chunk header");
+        let start = u16::from_le_bytes(delta[off..off + 2].try_into().unwrap()) as usize;
+        let len = u16::from_le_bytes(delta[off + 2..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        ensure!(
+            off + len <= delta.len() && start + len <= base.len(),
+            "corrupted delta chunk bounds"
+        );
+        base[start..start + len].copy_from_slice(&delta[off..off + len]);
+        off += len;
+    }
+    Ok(())
+}
 
 impl PageStore {
     fn open(data_dir: &Path) -> Result<Self> {
@@ -73,23 +161,36 @@ impl PageStore {
             Self::replay_wal(&mut file, &mut timelines)?;
         }
 
-        let wal = OpenOptions::new()
+        let mut wal_append = OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
             .open(&wal_path)
             .with_context(|| format!("open {} for append", wal_path.display()))?;
+        let pos = wal_append.seek(SeekFrom::End(0))?;
+        let wal_reader = File::open(&wal_path)
+            .with_context(|| format!("open {} for pread", wal_path.display()))?;
 
         Ok(Self {
             timelines: RwLock::new(timelines),
-            wal: Mutex::new(BufWriter::with_capacity(256 * 1024, wal)),
+            wal_writer: Mutex::new(WalWriter {
+                writer: BufWriter::with_capacity(256 * 1024, wal_append),
+                pos,
+            }),
+            wal_reader,
         })
     }
 
     fn flush_wal(&self) -> Result<()> {
-        let mut wal = self.wal.lock().unwrap();
-        wal.flush()?;
-        wal.get_ref().sync_data()?;
+        let mut w = self.wal_writer.lock().unwrap();
+        w.writer.flush()?;
+        w.writer.get_ref().sync_data()?;
+        Ok(())
+    }
+
+    fn flush_wal_buffer_only(&self) -> Result<()> {
+        let mut w = self.wal_writer.lock().unwrap();
+        w.writer.flush()?;
         Ok(())
     }
 }
@@ -101,8 +202,8 @@ impl Drop for PageStore {
 }
 
 impl PageStore {
-
     fn replay_wal(file: &mut File, timelines: &mut BTreeMap<u64, Timeline>) -> Result<()> {
+        let mut pos = 0u64;
         loop {
             let mut hdr = [0u8; 5];
             match file.read_exact(&mut hdr) {
@@ -113,22 +214,37 @@ impl PageStore {
             let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
             ensure!(magic == WAL_MAGIC, "corrupted WAL magic 0x{magic:08x}");
             let rec_type = hdr[4];
+            pos += 5;
             match rec_type {
-                WAL_REC_PUT_PAGE => {
+                WAL_REC_PUT_PAGE | WAL_REC_PUT_PAGE_DELTA => {
+                    let is_delta = rec_type == WAL_REC_PUT_PAGE_DELTA;
                     let mut meta = [0u8; 28];
                     file.read_exact(&mut meta).context("read WAL PUT_PAGE meta")?;
+                    pos += 28;
                     let timeline_id = u64::from_le_bytes(meta[0..8].try_into().unwrap());
                     let space_id = u32::from_le_bytes(meta[8..12].try_into().unwrap());
                     let page_no = u32::from_le_bytes(meta[12..16].try_into().unwrap());
                     let lsn = u64::from_le_bytes(meta[16..24].try_into().unwrap());
-                    let len = u32::from_le_bytes(meta[24..28].try_into().unwrap()) as usize;
-                    let mut data = vec![0u8; len];
-                    file.read_exact(&mut data).context("read WAL PUT_PAGE payload")?;
-                    Self::apply_put_page(timelines, timeline_id, space_id, page_no, lsn, data)?;
+                    let len = u32::from_le_bytes(meta[24..28].try_into().unwrap());
+                    let payload_offset = pos;
+                    file.seek(SeekFrom::Current(i64::from(len)))
+                        .context("seek past WAL PUT_PAGE payload")?;
+                    pos += u64::from(len);
+                    Self::apply_put_page_slice(
+                        timelines,
+                        timeline_id,
+                        space_id,
+                        page_no,
+                        lsn,
+                        payload_offset,
+                        len,
+                        is_delta,
+                    )?;
                 }
                 WAL_REC_BRANCH => {
                     let mut meta = [0u8; 24];
                     file.read_exact(&mut meta).context("read WAL BRANCH meta")?;
+                    pos += 24;
                     let src_id = u64::from_le_bytes(meta[0..8].try_into().unwrap());
                     let dst_id = u64::from_le_bytes(meta[8..16].try_into().unwrap());
                     let branch_lsn = u64::from_le_bytes(meta[16..24].try_into().unwrap());
@@ -137,6 +253,7 @@ impl PageStore {
                 WAL_REC_SPACE_META => {
                     let mut meta = [0u8; 16 + SPACE_META_LEN];
                     file.read_exact(&mut meta).context("read WAL SPACE_META")?;
+                    pos += (16 + SPACE_META_LEN) as u64;
                     let timeline_id = u64::from_le_bytes(meta[0..8].try_into().unwrap());
                     let lsn = u64::from_le_bytes(meta[8..16].try_into().unwrap());
                     let payload_bytes: &[u8; SPACE_META_LEN] =
@@ -144,29 +261,72 @@ impl PageStore {
                     let payload = PsSpaceMetaPayload::from_bytes(payload_bytes)?;
                     Self::apply_space_meta(timelines, timeline_id, lsn, payload)?;
                 }
+                WAL_REC_FRM => {
+                    let mut meta = [0u8; 16 + FRM_META_HEADER_LEN];
+                    file.read_exact(&mut meta).context("read WAL FRM header")?;
+                    pos += (16 + FRM_META_HEADER_LEN) as u64;
+                    let timeline_id = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+                    let lsn = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+                    let hdr_bytes: &[u8; FRM_META_HEADER_LEN] =
+                        meta[16..16 + FRM_META_HEADER_LEN].try_into().unwrap();
+                    let (deleted, frm_len, rel_path) = FrmSnapshot::decode_header(hdr_bytes)?;
+                    let mut data = vec![0u8; frm_len as usize];
+                    if frm_len > 0 {
+                        file.read_exact(&mut data).context("read WAL FRM payload")?;
+                        pos += u64::from(frm_len);
+                    }
+                    Self::apply_frm(
+                        timelines,
+                        timeline_id,
+                        lsn,
+                        FrmSnapshot {
+                            rel_path,
+                            deleted,
+                            data,
+                        },
+                    )?;
+                }
                 other => bail!("unknown WAL record type {other}"),
             }
         }
         Ok(())
     }
 
-    fn apply_put_page(
+    #[allow(clippy::too_many_arguments)]
+    fn apply_put_page_slice(
         timelines: &mut BTreeMap<u64, Timeline>,
         timeline_id: u64,
         space_id: u32,
         page_no: u32,
         lsn: u64,
-        data: Vec<u8>,
+        wal_offset: u64,
+        len: u32,
+        is_delta: bool,
     ) -> Result<u64> {
         let tl = timelines
             .get_mut(&timeline_id)
             .with_context(|| format!("unknown timeline {timeline_id}"))?;
         let eff_lsn = if lsn == 0 { tl.max_lsn.max(1) } else { lsn };
         tl.max_lsn = tl.max_lsn.max(eff_lsn);
-        tl.pages
-            .entry((space_id, page_no))
-            .or_default()
-            .insert(eff_lsn, data);
+        let versions = tl.pages.entry((space_id, page_no)).or_default();
+        let prev_depth = versions
+            .range(..eff_lsn)
+            .next_back()
+            .map_or(0, |(_, s)| s.chain_depth);
+        let chain_depth = if is_delta {
+            prev_depth.saturating_add(1)
+        } else {
+            0
+        };
+        versions.insert(
+            eff_lsn,
+            PageSlice {
+                wal_offset,
+                len,
+                is_delta,
+                chain_depth,
+            },
+        );
         if let Some(meta_versions) = tl.space_meta.get_mut(&space_id) {
             if let Some((_, latest)) = meta_versions.iter().next_back() {
                 if !latest.deleted && page_no + 1 > latest.size_in_pages {
@@ -206,6 +366,25 @@ impl PageStore {
         Ok(eff_lsn)
     }
 
+    fn apply_frm(
+        timelines: &mut BTreeMap<u64, Timeline>,
+        timeline_id: u64,
+        lsn: u64,
+        mut frm: FrmSnapshot,
+    ) -> Result<u64> {
+        let tl = timelines
+            .get_mut(&timeline_id)
+            .with_context(|| format!("unknown timeline {timeline_id}"))?;
+        let eff_lsn = if lsn == 0 { tl.max_lsn.max(1) } else { lsn };
+        tl.max_lsn = tl.max_lsn.max(eff_lsn);
+        frm.rel_path = normalize_rel_path(&frm.rel_path);
+        tl.frm_meta
+            .entry(frm.rel_path.clone())
+            .or_default()
+            .insert(eff_lsn, frm);
+        Ok(eff_lsn)
+    }
+
     fn apply_branch(
         timelines: &mut BTreeMap<u64, Timeline>,
         src_id: u64,
@@ -238,6 +417,79 @@ impl PageStore {
         Ok(branch_lsn)
     }
 
+    fn read_slice(&self, slice: PageSlice) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; slice.len as usize];
+        if let Err(err) = self.wal_reader.read_exact_at(&mut buf, slice.wal_offset) {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                self.flush_wal_buffer_only()?;
+                self.wal_reader
+                    .read_exact_at(&mut buf, slice.wal_offset)
+                    .context("pread WAL slice after flush")?;
+            } else {
+                return Err(err).context("pread WAL slice");
+            }
+        }
+        Ok(buf)
+    }
+
+    fn reconstruct_from_map(
+        &self,
+        timelines: &BTreeMap<u64, Timeline>,
+        timeline_id: u64,
+        space_id: u32,
+        page_no: u32,
+        req_lsn: u64,
+    ) -> Result<Option<(u64, Vec<u8>)>> {
+        let mut cur_id = timeline_id;
+        let mut upper_lsn = if req_lsn == 0 { u64::MAX } else { req_lsn };
+        let mut chain_slices = Vec::new();
+        let mut top_lsn = 0u64;
+
+        loop {
+            let tl = timelines
+                .get(&cur_id)
+                .with_context(|| format!("unknown timeline {cur_id}"))?;
+            if let Some(versions) = tl.pages.get(&(space_id, page_no)) {
+                for (&ver_lsn, &slice) in versions.range(..=upper_lsn).rev() {
+                    if top_lsn == 0 {
+                        top_lsn = ver_lsn;
+                    }
+                    chain_slices.push(slice);
+                    if !slice.is_delta {
+                        return self.materialize_slice_chain(top_lsn, &chain_slices);
+                    }
+                }
+            }
+            if tl.ancestor_timeline_id == 0 {
+                break;
+            }
+            upper_lsn = upper_lsn.min(tl.ancestor_lsn);
+            cur_id = tl.ancestor_timeline_id;
+        }
+
+        if chain_slices.is_empty() {
+            return Ok(None);
+        }
+        self.materialize_slice_chain(top_lsn, &chain_slices)
+    }
+
+    fn materialize_slice_chain(
+        &self,
+        top_lsn: u64,
+        chain_slices: &[PageSlice],
+    ) -> Result<Option<(u64, Vec<u8>)>> {
+        let mut page = Vec::new();
+        for slice in chain_slices.iter().rev() {
+            let raw = self.read_slice(*slice)?;
+            if slice.is_delta {
+                apply_page_delta(&mut page, &raw)?;
+            } else {
+                page = raw;
+            }
+        }
+        Ok(Some((top_lsn, page)))
+    }
+
     fn put_page(
         &self,
         timeline_id: u64,
@@ -246,29 +498,70 @@ impl PageStore {
         lsn: u64,
         data: Vec<u8>,
     ) -> Result<u64> {
-        let len = data.len() as u32;
-        let resolved = {
-            let mut timelines = self.timelines.write().unwrap();
+        let (eff_lsn, prev_page) = {
+            let timelines = self.timelines.read().unwrap();
             let tl = timelines
                 .get(&timeline_id)
                 .with_context(|| format!("unknown timeline {timeline_id}"))?;
             let eff = if lsn == 0 { tl.max_lsn.max(1) } else { lsn };
-            Self::apply_put_page(&mut timelines, timeline_id, space_id, page_no, eff, data.clone())?
+            let can_delta = tl
+                .pages
+                .get(&(space_id, page_no))
+                .and_then(|v| v.range(..=eff).next_back())
+                .is_some_and(|(&prev_lsn, s)| prev_lsn < eff && s.chain_depth < MAX_DELTA_DEPTH);
+            let base = if can_delta {
+                self.reconstruct_from_map(&timelines, timeline_id, space_id, page_no, eff.saturating_sub(1))?
+                    .map(|(_, b)| b)
+            } else {
+                None
+            };
+            (eff, base)
         };
-        {
-            let mut wal = self.wal.lock().unwrap();
+
+        let (is_delta, payload) = if let Some(ref base) = prev_page {
+            if let Some(delta_bytes) = encode_page_delta(base, &data) {
+                (true, delta_bytes)
+            } else {
+                (false, data)
+            }
+        } else {
+            (false, data)
+        };
+
+        let payload_len = payload.len() as u32;
+        let wal_offset = {
+            let mut w = self.wal_writer.lock().unwrap();
+            let rec_type = if is_delta {
+                WAL_REC_PUT_PAGE_DELTA
+            } else {
+                WAL_REC_PUT_PAGE
+            };
             let mut hdr = [0u8; 5 + 28];
             hdr[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
-            hdr[4] = WAL_REC_PUT_PAGE;
+            hdr[4] = rec_type;
             hdr[5..13].copy_from_slice(&timeline_id.to_le_bytes());
             hdr[13..17].copy_from_slice(&space_id.to_le_bytes());
             hdr[17..21].copy_from_slice(&page_no.to_le_bytes());
-            hdr[21..29].copy_from_slice(&resolved.to_le_bytes());
-            hdr[29..33].copy_from_slice(&len.to_le_bytes());
-            wal.write_all(&hdr)?;
-            wal.write_all(&data)?;
-        }
-        Ok(resolved)
+            hdr[21..29].copy_from_slice(&eff_lsn.to_le_bytes());
+            hdr[29..33].copy_from_slice(&payload_len.to_le_bytes());
+            w.writer.write_all(&hdr)?;
+            let data_off = w.pos + 33;
+            w.writer.write_all(&payload)?;
+            w.pos += 33 + u64::from(payload_len);
+            data_off
+        };
+
+        let mut timelines = self.timelines.write().unwrap();
+        Self::apply_put_page_slice(
+            &mut timelines,
+            timeline_id,
+            space_id,
+            page_no,
+            eff_lsn,
+            wal_offset,
+            payload_len,
+            is_delta,
+        )
     }
 
     fn space_meta(
@@ -285,32 +578,59 @@ impl PageStore {
             if lsn == 0 { tl.max_lsn.max(1) } else { lsn }
         };
         {
-            let mut wal = self.wal.lock().unwrap();
+            let mut w = self.wal_writer.lock().unwrap();
             let mut rec = [0u8; 5 + 16 + SPACE_META_LEN];
             rec[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
             rec[4] = WAL_REC_SPACE_META;
             rec[5..13].copy_from_slice(&timeline_id.to_le_bytes());
             rec[13..21].copy_from_slice(&eff_lsn.to_le_bytes());
             rec[21..21 + SPACE_META_LEN].copy_from_slice(&payload.to_bytes());
-            wal.write_all(&rec)?;
+            w.writer.write_all(&rec)?;
+            w.pos += rec.len() as u64;
         }
         Self::apply_space_meta(&mut timelines, timeline_id, eff_lsn, payload)
+    }
+
+    fn put_frm(&self, timeline_id: u64, lsn: u64, frm: FrmSnapshot) -> Result<u64> {
+        let mut timelines = self.timelines.write().unwrap();
+        let eff_lsn = {
+            let tl = timelines
+                .get(&timeline_id)
+                .with_context(|| format!("unknown timeline {timeline_id}"))?;
+            if lsn == 0 { tl.max_lsn.max(1) } else { lsn }
+        };
+        {
+            let mut w = self.wal_writer.lock().unwrap();
+            let mut hdr = [0u8; 5 + 16 + FRM_META_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
+            hdr[4] = WAL_REC_FRM;
+            hdr[5..13].copy_from_slice(&timeline_id.to_le_bytes());
+            hdr[13..21].copy_from_slice(&eff_lsn.to_le_bytes());
+            hdr[21..21 + FRM_META_HEADER_LEN].copy_from_slice(&frm.encode_header());
+            w.writer.write_all(&hdr)?;
+            if !frm.data.is_empty() {
+                w.writer.write_all(&frm.data)?;
+            }
+            w.pos += (hdr.len() + frm.data.len()) as u64;
+        }
+        Self::apply_frm(&mut timelines, timeline_id, eff_lsn, frm)
     }
 
     fn branch_create(&self, src_id: u64, dst_id: u64, req_lsn: u64) -> Result<u64> {
         let mut timelines = self.timelines.write().unwrap();
         let branch_lsn = Self::apply_branch(&mut timelines, src_id, dst_id, req_lsn)?;
         {
-            let mut wal = self.wal.lock().unwrap();
+            let mut w = self.wal_writer.lock().unwrap();
             let mut rec = [0u8; 5 + 24];
             rec[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
             rec[4] = WAL_REC_BRANCH;
             rec[5..13].copy_from_slice(&src_id.to_le_bytes());
             rec[13..21].copy_from_slice(&dst_id.to_le_bytes());
             rec[21..29].copy_from_slice(&branch_lsn.to_le_bytes());
-            wal.write_all(&rec)?;
-            wal.flush()?;
-            wal.get_ref().sync_data()?;
+            w.writer.write_all(&rec)?;
+            w.pos += rec.len() as u64;
+            w.writer.flush()?;
+            w.writer.get_ref().sync_data()?;
         }
         Ok(branch_lsn)
     }
@@ -322,34 +642,9 @@ impl PageStore {
         page_no: u32,
         req_lsn: u64,
     ) -> Result<Option<(u64, Vec<u8>)>> {
+        self.flush_wal_buffer_only()?;
         let timelines = self.timelines.read().unwrap();
-        Self::get_page_from_map(&timelines, timeline_id, space_id, page_no, req_lsn)
-    }
-
-    fn get_page_from_map(
-        timelines: &BTreeMap<u64, Timeline>,
-        timeline_id: u64,
-        space_id: u32,
-        page_no: u32,
-        req_lsn: u64,
-    ) -> Result<Option<(u64, Vec<u8>)>> {
-        let mut cur_id = timeline_id;
-        let mut upper_lsn = if req_lsn == 0 { u64::MAX } else { req_lsn };
-        loop {
-            let tl = timelines
-                .get(&cur_id)
-                .with_context(|| format!("unknown timeline {cur_id}"))?;
-            if let Some(versions) = tl.pages.get(&(space_id, page_no)) {
-                if let Some((&found_lsn, bytes)) = versions.range(..=upper_lsn).next_back() {
-                    return Ok(Some((found_lsn, bytes.clone())));
-                }
-            }
-            if tl.ancestor_timeline_id == 0 {
-                return Ok(None);
-            }
-            upper_lsn = upper_lsn.min(tl.ancestor_lsn);
-            cur_id = tl.ancestor_timeline_id;
-        }
+        self.reconstruct_from_map(&timelines, timeline_id, space_id, page_no, req_lsn)
     }
 
     fn timeline_info(&self, timeline_id: u64) -> Result<u64> {
@@ -358,6 +653,70 @@ impl PageStore {
             .get(&timeline_id)
             .with_context(|| format!("unknown timeline {timeline_id}"))?;
         Ok(tl.max_lsn)
+    }
+
+    fn compact(&self, timeline_id: u64) -> Result<u64> {
+        self.flush_wal_buffer_only()?;
+        let to_materialize: Vec<((u32, u32), u64, Vec<u8>, Vec<u64>)> = {
+            let timelines = self.timelines.read().unwrap();
+            let tl = timelines
+                .get(&timeline_id)
+                .with_context(|| format!("unknown timeline {timeline_id}"))?;
+            let retain = tl.retain_lsns.clone();
+            let mut items = Vec::new();
+            for (&(space_id, page_no), versions) in &tl.pages {
+                if let Some((&latest_lsn, &latest_slice)) = versions.iter().next_back() {
+                    if latest_slice.is_delta {
+                        if let Some((_, full_bytes)) =
+                            self.reconstruct_from_map(&timelines, timeline_id, space_id, page_no, latest_lsn)?
+                        {
+                            items.push(((space_id, page_no), latest_lsn, full_bytes, retain.clone()));
+                        }
+                    }
+                }
+            }
+            items
+        };
+
+        for ((space_id, page_no), latest_lsn, full_bytes, retain) in to_materialize {
+            let payload_len = full_bytes.len() as u32;
+            let wal_offset = {
+                let mut w = self.wal_writer.lock().unwrap();
+                let mut hdr = [0u8; 5 + 28];
+                hdr[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
+                hdr[4] = WAL_REC_PUT_PAGE;
+                hdr[5..13].copy_from_slice(&timeline_id.to_le_bytes());
+                hdr[13..17].copy_from_slice(&space_id.to_le_bytes());
+                hdr[17..21].copy_from_slice(&page_no.to_le_bytes());
+                hdr[21..29].copy_from_slice(&latest_lsn.to_le_bytes());
+                hdr[29..33].copy_from_slice(&payload_len.to_le_bytes());
+                w.writer.write_all(&hdr)?;
+                let data_off = w.pos + 33;
+                w.writer.write_all(&full_bytes)?;
+                w.pos += 33 + u64::from(payload_len);
+                data_off
+            };
+
+            let mut timelines = self.timelines.write().unwrap();
+            if let Some(tl) = timelines.get_mut(&timeline_id) {
+                if let Some(versions) = tl.pages.get_mut(&(space_id, page_no)) {
+                    versions.insert(
+                        latest_lsn,
+                        PageSlice {
+                            wal_offset,
+                            len: payload_len,
+                            is_delta: false,
+                            chain_depth: 0,
+                        },
+                    );
+                    if retain.is_empty() {
+                        versions.retain(|&lsn, _| lsn == latest_lsn);
+                    }
+                }
+            }
+        }
+        self.flush_wal()?;
+        self.timeline_info(timeline_id)
     }
 
     fn list_spaces(&self, timeline_id: u64, req_lsn: u64) -> Result<(u64, Vec<SpaceSnapshot>)> {
@@ -415,7 +774,7 @@ impl PageStore {
             }
 
             let Some((page0_lsn, page0)) =
-                Self::get_page_from_map(&timelines, timeline_id, space_id, 0, resolved_lsn)?
+                self.reconstruct_from_map(&timelines, timeline_id, space_id, 0, resolved_lsn)?
             else {
                 continue;
             };
@@ -446,6 +805,56 @@ impl PageStore {
                 rel_path,
                 page0,
             });
+        }
+        Ok((resolved_lsn, result))
+    }
+
+    fn list_frms(&self, timeline_id: u64, req_lsn: u64) -> Result<(u64, Vec<FrmSnapshot>)> {
+        self.flush_wal()?;
+        let timelines = self.timelines.read().unwrap();
+        let base_tl = timelines
+            .get(&timeline_id)
+            .with_context(|| format!("unknown timeline {timeline_id}"))?;
+        let resolved_lsn = if req_lsn == 0 || req_lsn == u64::MAX {
+            base_tl.max_lsn
+        } else {
+            req_lsn
+        };
+
+        let mut chain = Vec::new();
+        let mut cur_id = timeline_id;
+        let mut upper_lsn = resolved_lsn;
+        loop {
+            let tl = timelines
+                .get(&cur_id)
+                .with_context(|| format!("unknown timeline {cur_id}"))?;
+            chain.push((tl, upper_lsn));
+            if tl.ancestor_timeline_id == 0 {
+                break;
+            }
+            upper_lsn = upper_lsn.min(tl.ancestor_lsn);
+            cur_id = tl.ancestor_timeline_id;
+        }
+
+        let mut all_paths = BTreeSet::new();
+        for (tl, _) in &chain {
+            for path in tl.frm_meta.keys() {
+                all_paths.insert(path.clone());
+            }
+        }
+
+        let mut result = Vec::new();
+        for path in all_paths {
+            for (tl, bound_lsn) in &chain {
+                if let Some(versions) = tl.frm_meta.get(&path) {
+                    if let Some((_, frm)) = versions.range(..=*bound_lsn).next_back() {
+                        if !frm.deleted {
+                            result.push(frm.clone());
+                        }
+                        break;
+                    }
+                }
+            }
         }
         Ok((resolved_lsn, result))
     }
@@ -581,6 +990,77 @@ fn handle_client(mut stream: UnixStream, store: Arc<PageStore>) -> Result<()> {
                     }
                 }
             }
+            PsOpCode::PutFrm => {
+                ensure!(
+                    (req.payload_len as usize) >= FRM_META_HEADER_LEN,
+                    "invalid PUT_FRM payload length {}",
+                    req.payload_len
+                );
+                let mut hdr_buf = [0u8; FRM_META_HEADER_LEN];
+                stream.read_exact(&mut hdr_buf).context("read PUT_FRM header")?;
+                let (deleted, frm_len, rel_path) = FrmSnapshot::decode_header(&hdr_buf)?;
+                ensure!(
+                    FRM_META_HEADER_LEN + (frm_len as usize) == req.payload_len as usize,
+                    "PUT_FRM length mismatch"
+                );
+                let mut data = vec![0u8; frm_len as usize];
+                if frm_len > 0 {
+                    stream.read_exact(&mut data).context("read PUT_FRM payload")?;
+                }
+                match store.put_frm(
+                    req.timeline_id,
+                    req.lsn,
+                    FrmSnapshot {
+                        rel_path,
+                        deleted,
+                        data,
+                    },
+                ) {
+                    Ok(lsn) => {
+                        let resp = PsResponseHeader::new(PsStatus::Ok, lsn, 0);
+                        stream.write_all(&resp.to_bytes())?;
+                    }
+                    Err(err) => {
+                        eprintln!("mdb_pageserver PUT_FRM error: {err:#}");
+                        let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
+                        stream.write_all(&resp.to_bytes())?;
+                    }
+                }
+            }
+            PsOpCode::ListFrms => {
+                match store.list_frms(req.timeline_id, req.lsn) {
+                    Ok((lsn, frms)) => {
+                        let mut payload = Vec::new();
+                        for f in &frms {
+                            payload.extend_from_slice(&f.encode_header());
+                            payload.extend_from_slice(&f.data);
+                        }
+                        let resp = PsResponseHeader::new(PsStatus::Ok, lsn, payload.len() as u32);
+                        stream.write_all(&resp.to_bytes())?;
+                        if !payload.is_empty() {
+                            stream.write_all(&payload)?;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("mdb_pageserver LIST_FRMS error: {err:#}");
+                        let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
+                        stream.write_all(&resp.to_bytes())?;
+                    }
+                }
+            }
+            PsOpCode::Compact => {
+                match store.compact(req.timeline_id) {
+                    Ok(lsn) => {
+                        let resp = PsResponseHeader::new(PsStatus::Ok, lsn, 0);
+                        stream.write_all(&resp.to_bytes())?;
+                    }
+                    Err(err) => {
+                        eprintln!("mdb_pageserver COMPACT error: {err:#}");
+                        let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
+                        stream.write_all(&resp.to_bytes())?;
+                    }
+                }
+            }
         }
         if PS_MAGIC == 0 {
             break;
@@ -662,8 +1142,8 @@ fn main() {
 mod tests {
     use super::*;
     use protocol::{
-        RESP_HEADER_LEN, SPACE_LIST_ENTRY_LEN, branch_create, get_page, list_spaces, ping,
-        put_page, send_space_meta, timeline_info,
+        FRM_META_HEADER_LEN, RESP_HEADER_LEN, SPACE_LIST_ENTRY_LEN, branch_create, compact,
+        get_page, list_frms, list_spaces, ping, put_frm, put_page, send_space_meta, timeline_info,
     };
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -720,6 +1200,7 @@ mod tests {
         assert_eq!(RESP_HEADER_LEN, 20);
         assert_eq!(SPACE_META_LEN, 265);
         assert_eq!(SPACE_LIST_ENTRY_LEN, 276);
+        assert_eq!(FRM_META_HEADER_LEN, 261);
     }
 
     #[test]
@@ -742,11 +1223,9 @@ mod tests {
         p2_v200[0..4].copy_from_slice(&200u32.to_le_bytes());
         put_page(&srv.socket, 1, 5, 2, 200, &p2_v200).unwrap();
 
-        // Branch timeline 2 at historical LSN 100, timeline 3 at latest LSN (200)
         assert_eq!(branch_create(&srv.socket, 1, 2, 100).unwrap(), 100);
         assert_eq!(branch_create(&srv.socket, 1, 3, 0).unwrap(), 200);
 
-        // Mutate timeline 1 at LSN 300: must not be visible to timeline 2 or 3
         let p2_v300 = vec![0x44u8; 16384];
         put_page(&srv.socket, 1, 5, 2, 300, &p2_v300).unwrap();
         assert_eq!(timeline_info(&srv.socket, 1).unwrap(), 300);
@@ -763,12 +1242,10 @@ mod tests {
         assert_eq!(lsn_t3, 200);
         assert_eq!(bytes_t3, p2_v200);
 
-        // Mutate timeline 2 at LSN 250 and create cascade branch timeline 4 from timeline 2
         let p2_t2_v250 = vec![0x55u8; 16384];
         put_page(&srv.socket, 2, 5, 2, 250, &p2_t2_v250).unwrap();
         assert_eq!(branch_create(&srv.socket, 2, 4, 0).unwrap(), 250);
 
-        // Drop space 5 in timeline 3 at LSN 260
         send_space_meta(&srv.socket, 3, 5, 4, true, "./test/t1.ibd", 260).unwrap();
         assert!(list_spaces(&srv.socket, 3, u64::MAX).unwrap().is_empty());
 
@@ -779,12 +1256,60 @@ mod tests {
         assert_eq!(spaces_t4[0].rel_path, "./test/t1.ibd");
         assert_eq!(spaces_t4[0].page0, p0_v100);
 
-        // Verify WAL persistence by reopening PageStore from disk
         let reopened = PageStore::open(&srv.dir).unwrap();
         let (re_lsn, re_bytes) = reopened.get_page(4, 5, 2, u64::MAX).unwrap().unwrap();
         assert_eq!(re_lsn, 250);
         assert_eq!(re_bytes, p2_t2_v250);
         assert!(reopened.list_spaces(3, u64::MAX).unwrap().1.is_empty());
         assert_eq!(reopened.list_spaces(4, u64::MAX).unwrap().1.len(), 1);
+    }
+
+    #[test]
+    fn delta_compression_frm_versioning_and_compaction() {
+        let srv = TestServer::new("delta-frm");
+        srv.spawn().unwrap();
+
+        let base_page = vec![0xAAu8; 16384];
+        put_page(&srv.socket, 1, 7, 1, 100, &base_page).unwrap();
+
+        let mut mod_page_1 = base_page.clone();
+        mod_page_1[128..148].copy_from_slice(b"row-update-version-1");
+        put_page(&srv.socket, 1, 7, 1, 110, &mod_page_1).unwrap();
+
+        let mut mod_page_2 = mod_page_1.clone();
+        mod_page_2[4096..4116].copy_from_slice(b"row-update-version-2");
+        put_page(&srv.socket, 1, 7, 1, 120, &mod_page_2).unwrap();
+
+        // Check that delta encoding saved space in pageserver.wal (1 base 16KB + 2 tiny deltas < 20KB total)
+        let (_, reconstructed) = get_page(&srv.socket, 1, 7, 1, u64::MAX).unwrap().unwrap();
+        assert_eq!(reconstructed, mod_page_2);
+        let wal_len = fs::metadata(srv.dir.join("pageserver.wal")).unwrap().len();
+        assert!(wal_len < 18000, "expected delta compression in WAL, got {wal_len} bytes");
+
+        // Versioned .frm lifecycle across LSNs
+        put_frm(&srv.socket, 1, "./demo/t1.frm", false, 100, b"frm-v1").unwrap();
+        put_frm(&srv.socket, 1, "./demo/t1.frm", false, 120, b"frm-v2-altered").unwrap();
+        put_frm(&srv.socket, 1, "./demo/t1.frm", true, 150, b"").unwrap();
+
+        let frms_100 = list_frms(&srv.socket, 1, 100).unwrap();
+        assert_eq!(frms_100.len(), 1);
+        assert_eq!(frms_100[0].data, b"frm-v1");
+
+        let frms_130 = list_frms(&srv.socket, 1, 130).unwrap();
+        assert_eq!(frms_130.len(), 1);
+        assert_eq!(frms_130[0].data, b"frm-v2-altered");
+
+        let frms_160 = list_frms(&srv.socket, 1, 160).unwrap();
+        assert!(frms_160.is_empty());
+
+        // Branch at historical LSN 110 before compaction
+        assert_eq!(branch_create(&srv.socket, 1, 2, 110).unwrap(), 110);
+        compact(&srv.socket, 1).unwrap();
+
+        // Both historical branch (LSN 110) and head of timeline 1 (LSN 120) must remain intact
+        let (_, branch_page) = get_page(&srv.socket, 2, 7, 1, u64::MAX).unwrap().unwrap();
+        assert_eq!(branch_page, mod_page_1);
+        let (_, head_page) = get_page(&srv.socket, 1, 7, 1, u64::MAX).unwrap().unwrap();
+        assert_eq!(head_page, mod_page_2);
     }
 }
