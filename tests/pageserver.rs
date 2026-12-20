@@ -10,7 +10,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const NAMES: [&str; 4] = ["main", "a", "b", "grandchild"];
+const NAMES: [&str; 5] = ["main", "a", "b", "grandchild", "pitr"];
 const ROWS: &str = "SELECT id,label,qty FROM demo.items WHERE id <= 3 ORDER BY id";
 const BASELINE: &str = "1\tbaseline-one\t10\n2\tbaseline-two\t20\n3\tbaseline-three\t30";
 const INDEXES: &str = "SELECT INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,INDEX_TYPE FROM information_schema.statistics WHERE TABLE_SCHEMA='demo' AND TABLE_NAME='items' ORDER BY INDEX_NAME,SEQ_IN_INDEX";
@@ -279,6 +279,8 @@ fn pageserver_branching_acceptance() -> Result<()> {
          CREATE TABLE demo.items (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL, qty INT NOT NULL, pad CHAR(200) NOT NULL DEFAULT '', KEY qty_idx(qty)) ENGINE=InnoDB; \
          INSERT INTO demo.items (id,label,qty,pad) VALUES (1,'baseline-one',10,REPEAT('a',200)),(2,'baseline-two',20,REPEAT('b',200)),(3,'baseline-three',30,REPEAT('c',200)); \
          INSERT INTO demo.items (id,label,qty,pad) SELECT seq, CONCAT('bulk-', seq), seq * 10, REPEAT('x', 200) FROM seq_4_to_2000; \
+         CREATE TABLE demo.ephemeral (id INT PRIMARY KEY, note VARCHAR(32)) ENGINE=InnoDB; \
+         INSERT INTO demo.ephemeral VALUES (77, 'alive-at-pitr-lsn'); \
          SET GLOBAL innodb_log_checkpoint_now = ON;",
     )?;
 
@@ -293,6 +295,13 @@ fn pageserver_branching_acceptance() -> Result<()> {
 
     let indexes = lab.sql("main", INDEXES)?;
     ensure!(indexes.contains("PRIMARY") && indexes.contains("qty_idx"));
+
+    // Record historical LSN before subsequent DML/DDL for PITR branching
+    let status_before = lab.ok(&["status"])?;
+    let pitr_lsn = status_before["instances"]["main"]["max_lsn"]
+        .as_u64()
+        .context("missing main max_lsn")?;
+    ensure!(pitr_lsn > 0, "unexpected pitr_lsn 0");
 
     // 2. Online branch with open uncommitted transaction whose dirty pages were flushed to mdb_pageserver
     let mut trx = lab.session("main")?;
@@ -335,7 +344,43 @@ fn pageserver_branching_acceptance() -> Result<()> {
     ensure!(lab.sql("grandchild", "SELECT qty FROM demo.items WHERE id=1")? == "200");
     ensure!(lab.sql("grandchild", "SELECT k FROM demo.a_only")? == "200");
 
-    // 4. Cold restart of branch 'a' and unmount/mount of mdb_pageserver
+    lab.sql("main", "DROP TABLE demo.ephemeral; SET GLOBAL innodb_log_checkpoint_now = ON;")?;
+    ensure!(
+        lab.sql(
+            "main",
+            "SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA='demo' AND TABLE_NAME='ephemeral'"
+        )? == "0"
+    );
+
+    // 4. Point-in-Time Branching (--lsn <pitr_lsn>) and Compaction (MVP-2)
+    lab.ok(&[
+        "branch",
+        "create",
+        "pitr",
+        "--from",
+        "main",
+        "--online",
+        "--lsn",
+        &pitr_lsn.to_string(),
+    ])?;
+    // At pitr_lsn, id=1 had qty=10, id=2 existed, demo.ephemeral existed, and main_only did not exist
+    ensure!(lab.sql("pitr", ROWS)? == BASELINE);
+    ensure!(lab.sql("pitr", "SELECT COUNT(*) FROM demo.items")? == "2000");
+    ensure!(lab.sql("pitr", "SELECT id, note FROM demo.ephemeral")? == "77\talive-at-pitr-lsn");
+    ensure!(
+        lab.sql(
+            "pitr",
+            "SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA='demo' AND TABLE_NAME='main_only'"
+        )? == "0"
+    );
+
+    // Run compaction and verify all timelines still read their exact versions
+    lab.ok(&["compact"])?;
+    ensure!(lab.sql("pitr", ROWS)? == BASELINE);
+    ensure!(lab.sql("main", "SELECT qty FROM demo.items WHERE id=1")? == "100");
+    ensure!(lab.sql("grandchild", "SELECT qty FROM demo.items WHERE id=1")? == "200");
+
+    // 5. Cold restart of branch 'a' and unmount/mount of mdb_pageserver
     lab.ok(&["stop", "a"])?;
     lab.ok(&["start", "a"])?;
     ensure!(lab.sql("a", "SELECT qty FROM demo.items WHERE id=1")? == "200");

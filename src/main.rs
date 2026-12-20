@@ -44,8 +44,11 @@ enum Action {
         #[arg(long, default_value = "main", value_parser = parse_name)] from: String,
         #[arg(long, help = "Take a crash-consistent snapshot without restarting the source")]
         online: bool,
+        #[arg(long, help = "Branch/snapshot at a specific historical LSN (Pageserver backend only)")]
+        lsn: Option<u64>,
     },
     Branch { #[command(subcommand)] action: BranchAction },
+    Compact,
     List,
     Status,
     Mount,
@@ -59,6 +62,8 @@ enum BranchAction {
         #[arg(long, default_value = "main", value_parser = parse_name)] from: String,
         #[arg(long, help = "Take a crash-consistent snapshot without restarting the source")]
         online: bool,
+        #[arg(long, help = "Branch/snapshot at a specific historical LSN (Pageserver backend only)")]
+        lsn: Option<u64>,
     },
 }
 
@@ -204,8 +209,11 @@ impl Lab {
         entry.phase = "stopped".into();
         self.save()
     }
-    fn capture(&mut self, name: &str, source: &str, online: bool) -> Result<()> {
+    fn capture(&mut self, name: &str, source: &str, online: bool, target_lsn: Option<u64>) -> Result<()> {
         self.verify_storage()?;
+        if target_lsn.is_some() {
+            ensure!(self.pageserver, "--lsn is only supported on the Pageserver backend");
+        }
         if let Some(existing) = self.snapshots.get(name) {
             bail!("snapshot {name} already exists in phase {}; retained for inspection", existing.phase);
         }
@@ -214,7 +222,7 @@ impl Lab {
         let entry = self.instances.get(source).context("unknown source instance")?;
         ensure!(matches!(entry.phase.as_str(), "stopped" | "ready"), "source is not in a stable managed state");
         let marker = entry.marker.clone();
-        if online { return self.capture_online(name, source, marker); }
+        if online { return self.capture_online(name, source, marker, target_lsn); }
         let was_running = self.alive(source)?;
         ensure!(was_running || entry.phase == "stopped", "source exited unexpectedly; start it to recover before an offline snapshot");
         let started = Instant::now();
@@ -227,9 +235,10 @@ impl Lab {
                 self.next_timeline_id += 1;
                 self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: false, lock_wait_ms: None, lock_held_ms: None, timeline_id: Some(snap_tl), branch_lsn: None });
                 self.save()?;
-                let branch_lsn = protocol::branch_create(&self.ps_socket(), src_tl, snap_tl, 0)?;
+                let branch_lsn = protocol::branch_create(&self.ps_socket(), src_tl, snap_tl, target_lsn.unwrap_or(0))?;
                 let spaces = protocol::list_spaces(&self.ps_socket(), snap_tl, branch_lsn)?;
-                storage::materialize_pageserver_dir(&self.datadir(source), &self.snapshot_path(name), &spaces, self.identity.uid, self.identity.gid)?;
+                let frms = protocol::list_frms(&self.ps_socket(), snap_tl, branch_lsn)?;
+                storage::materialize_pageserver_dir(&self.datadir(source), &self.snapshot_path(name), &spaces, &frms, target_lsn.is_some(), self.identity.uid, self.identity.gid)?;
                 let snap = self.snapshots.get_mut(name).unwrap();
                 snap.branch_lsn = Some(branch_lsn);
                 snap.phase = "ready".into();
@@ -251,7 +260,7 @@ impl Lab {
             _ => Ok(()),
         }
     }
-    fn capture_online(&mut self, name: &str, source: &str, marker: String) -> Result<()> {
+    fn capture_online(&mut self, name: &str, source: &str, marker: String, target_lsn: Option<u64>) -> Result<()> {
         self.verify_binaries()?;
         ensure!(self.binaries.version == "13.2.2", "online snapshots are currently supported only for the verified MariaDB 13.2.2 version");
         ensure!(self.instances[source].phase == "ready" && self.alive(source)?, "online snapshot requires a running ready source");
@@ -276,9 +285,10 @@ impl Lab {
                 self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: true, lock_wait_ms: Some(wait_ms), lock_held_ms: None, timeline_id: Some(snap_tl), branch_lsn: None });
                 self.save()?;
                 guard.check_held()?;
-                let branch_lsn = protocol::branch_create(&self.ps_socket(), src_tl, snap_tl, 0)?;
+                let branch_lsn = protocol::branch_create(&self.ps_socket(), src_tl, snap_tl, target_lsn.unwrap_or(0))?;
                 let spaces = protocol::list_spaces(&self.ps_socket(), snap_tl, branch_lsn)?;
-                storage::materialize_pageserver_dir(&self.datadir(source), &self.snapshot_path(name), &spaces, self.identity.uid, self.identity.gid)?;
+                let frms = protocol::list_frms(&self.ps_socket(), snap_tl, branch_lsn)?;
+                storage::materialize_pageserver_dir(&self.datadir(source), &self.snapshot_path(name), &spaces, &frms, target_lsn.is_some(), self.identity.uid, self.identity.gid)?;
                 self.snapshots.get_mut(name).unwrap().branch_lsn = Some(branch_lsn);
                 guard.check_held()?;
             } else {
@@ -307,12 +317,12 @@ impl Lab {
             _ => Ok(()),
         }
     }
-    fn branch(&mut self, name: &str, source: &str, online: bool) -> Result<()> {
+    fn branch(&mut self, name: &str, source: &str, online: bool, target_lsn: Option<u64>) -> Result<()> {
         self.verify_storage()?;
         ensure!(!self.instances.contains_key(name) && !self.datadir(name).exists() && !self.runtime(name).exists(), "branch already exists");
         let snapshot_name = format!("s{}", fresh_id()?.replace('-', "").get(..24).unwrap());
         storage::validate_name(&snapshot_name)?;
-        self.capture(&snapshot_name, source, online)?;
+        self.capture(&snapshot_name, source, online, target_lsn)?;
         let marker = self.snapshots[&snapshot_name].marker.clone();
         if self.pageserver {
             let snap_tl = self.snapshots[&snapshot_name].timeline_id.context("missing snapshot timeline_id")?;
@@ -322,7 +332,8 @@ impl Lab {
             self.save()?;
             let branch_lsn = protocol::branch_create(&self.ps_socket(), snap_tl, branch_tl, 0)?;
             let spaces = protocol::list_spaces(&self.ps_socket(), branch_tl, branch_lsn)?;
-            storage::materialize_pageserver_dir(&self.snapshot_path(&snapshot_name), &self.datadir(name), &spaces, self.identity.uid, self.identity.gid)?;
+            let frms = protocol::list_frms(&self.ps_socket(), branch_tl, branch_lsn)?;
+            storage::materialize_pageserver_dir(&self.snapshot_path(&snapshot_name), &self.datadir(name), &spaces, &frms, target_lsn.is_some(), self.identity.uid, self.identity.gid)?;
             storage::create_dir(&self.runtime(name), 0o700)?;
             server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, Some(&self.ps_socket()), Some(branch_tl))?;
         } else {
@@ -336,16 +347,32 @@ impl Lab {
         self.save()?;
         self.start(name)
     }
+    fn compact(&mut self) -> Result<()> {
+        self.verify_storage()?;
+        ensure!(self.pageserver, "compact is only supported on the Pageserver backend");
+        for instance in self.instances.values() {
+            if let Some(tl) = instance.timeline_id {
+                protocol::compact(&self.ps_socket(), tl)?;
+            }
+        }
+        Ok(())
+    }
     fn status(&self) -> Result<serde_json::Value> {
         let storage_error = if self.phase == "unmounted" { None } else { self.verify_storage().err().map(|e| format!("{e:#}")) };
         let mut instances = serde_json::Map::new();
         for (name, instance) in &self.instances {
             let alive = self.alive(name);
+            let max_lsn = if self.pageserver && self.phase == "ready" {
+                instance.timeline_id.and_then(|tl| protocol::timeline_info(&self.ps_socket(), tl).ok())
+            } else {
+                None
+            };
             instances.insert(name.clone(), serde_json::json!({
                 "phase": instance.phase, "running": alive.as_ref().ok(),
                 "process_error": alive.err().map(|e| format!("{e:#}")),
                 "pid": instance.process.as_ref().map(|p| p.pid), "datadir": self.datadir(name),
                 "socket": self.runtime(name).join("server.sock"), "origin": instance.origin,
+                "timeline_id": instance.timeline_id, "max_lsn": max_lsn,
             }));
         }
         Ok(serde_json::json!({ "root": self.root, "phase": self.phase,
@@ -613,8 +640,9 @@ fn execute(cli: Cli) -> Result<()> {
             match action {
                 Action::Start { name } => lab.state.start(&name)?,
                 Action::Stop { name } => lab.state.stop(&name)?,
-                Action::Snapshot { name, from, online } => lab.state.capture(&name, &from, online)?,
-                Action::Branch { action: BranchAction::Create { name, from, online } } => lab.state.branch(&name, &from, online)?,
+                Action::Snapshot { name, from, online, lsn } => lab.state.capture(&name, &from, online, lsn)?,
+                Action::Branch { action: BranchAction::Create { name, from, online, lsn } } => lab.state.branch(&name, &from, online, lsn)?,
+                Action::Compact => lab.state.compact()?,
                 Action::Mount => lab.state.mount()?,
                 Action::Unmount => lab.state.unmount()?,
                 Action::List | Action::Status => {},

@@ -253,7 +253,22 @@ fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-fn copy_thin_tree(src: &Path, dst: &Path, uid: u32, gid: u32) -> Result<()> {
+fn is_system_schema(dir_name: &str) -> bool {
+    matches!(
+        dir_name,
+        "mysql" | "performance_schema" | "sys" | "branchctl_meta"
+    )
+}
+
+fn copy_thin_tree(
+    src: &Path,
+    dst: &Path,
+    uid: u32,
+    gid: u32,
+    in_user_schema: bool,
+    use_versioned_frms: bool,
+    historical_lsn: bool,
+) -> Result<()> {
     create_dir(dst, 0o700)?;
     chown_path(dst, uid, gid)?;
     for entry in fs::read_dir(src)? {
@@ -268,13 +283,37 @@ fn copy_thin_tree(src: &Path, dst: &Path, uid: u32, gid: u32) -> Result<()> {
         let name_str = name.to_string_lossy();
         let dst_path = dst.join(&name);
         if meta.is_dir() {
-            copy_thin_tree(&entry.path(), &dst_path, uid, gid)?;
+            let child_is_user_schema = in_user_schema || !is_system_schema(&name_str);
+            copy_thin_tree(
+                &entry.path(),
+                &dst_path,
+                uid,
+                gid,
+                child_is_user_schema,
+                use_versioned_frms,
+                historical_lsn,
+            )?;
         } else if meta.is_file() {
             if name_str == "ibdata1"
                 || name_str == "ib_buffer_pool"
                 || name_str.starts_with("undo")
                 || name_str.ends_with(".ibd")
             {
+                continue;
+            }
+            if historical_lsn && name_str == "ib_logfile0" {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o660)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&dst_path)?;
+                f.sync_all()?;
+                chown_path(&dst_path, uid, gid)?;
+                continue;
+            }
+            if use_versioned_frms && in_user_schema && name_str.ends_with(".frm") {
                 continue;
             }
             fs::copy(entry.path(), &dst_path)
@@ -290,6 +329,8 @@ pub fn materialize_pageserver_dir(
     source: &Path,
     dest: &Path,
     spaces: &[crate::protocol::SpaceSnapshot],
+    frms: &[crate::protocol::FrmSnapshot],
+    historical_lsn: bool,
     uid: u32,
     gid: u32,
 ) -> Result<()> {
@@ -298,7 +339,74 @@ pub fn materialize_pageserver_dir(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    copy_thin_tree(source, dest, uid, gid)?;
+    let use_versioned_frms = !frms.is_empty();
+    copy_thin_tree(
+        source,
+        dest,
+        uid,
+        gid,
+        false,
+        use_versioned_frms,
+        historical_lsn,
+    )?;
+    for frm in frms {
+        if frm.deleted {
+            continue;
+        }
+        let rel = frm.rel_path.trim_start_matches(['.', '/']);
+        if rel.is_empty() {
+            continue;
+        }
+        let rel_path = Path::new(rel);
+        ensure!(
+            rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "unsafe frm relative path: {}",
+            frm.rel_path
+        );
+        if let Some(first_comp) = rel_path.components().next() {
+            if is_system_schema(&first_comp.as_os_str().to_string_lossy()) {
+                continue;
+            }
+        }
+        let target = dest.join(rel_path);
+        if let Some(parent_dir) = target.parent() {
+            if !parent_dir.exists() {
+                create_dir(parent_dir, 0o700)?;
+                chown_path(parent_dir, uid, gid)?;
+            }
+            let db_opt = parent_dir.join("db.opt");
+            if !db_opt.exists() {
+                let mut opt_file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o660)
+                    .open(&db_opt)?;
+                opt_file.write_all(b"default-character-set=utf8mb4\ndefault-collation=utf8mb4_uca1400_ai_ci\n")?;
+                opt_file.sync_all()?;
+                chown_path(&db_opt, uid, gid)?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o660)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&target)
+            .with_context(|| format!("write versioned frm {}", target.display()))?;
+        file.write_all(&frm.data)?;
+        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        ensure!(
+            rc == 0,
+            "fchown {}: {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        );
+        file.sync_all()?;
+    }
     for sp in spaces {
         let rel = sp.rel_path.trim_start_matches(['.', '/']);
         ensure!(!rel.is_empty(), "empty tablespace relative path");
