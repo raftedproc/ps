@@ -1,3 +1,4 @@
+mod protocol;
 mod server;
 mod storage;
 
@@ -23,8 +24,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Init {
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1024..=1048576))]
-        size_mib: u64,
+        #[arg(long, required_unless_present = "pageserver", value_parser = clap::value_parser!(u64).range(1024..=1048576))]
+        size_mib: Option<u64>,
+        #[arg(long, help = "Use InnoDB Pageserver backend instead of loop-backed Btrfs")]
+        pageserver: bool,
         #[arg(long, default_value = "mysql")]
         user: String,
         #[arg(long, default_value = "/usr/sbin/mariadbd")]
@@ -70,6 +73,12 @@ struct Lab {
     format: u32,
     root: PathBuf,
     phase: String,
+    #[serde(default)]
+    pageserver: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pageserver_process: Option<Process>,
+    #[serde(default)]
+    next_timeline_id: u64,
     image_inode: u64,
     image_device: u64,
     filesystem_uuid: Option<String>,
@@ -87,6 +96,8 @@ struct Instance {
     phase: String,
     process: Option<Process>,
     origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline_id: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -101,6 +112,10 @@ struct Snapshot {
     lock_wait_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lock_held_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_lsn: Option<u64>,
 }
 
 struct LockedLab {
@@ -110,6 +125,8 @@ struct LockedLab {
 
 impl Lab {
     fn mountpoint(&self) -> PathBuf { self.root.join("fs") }
+    fn ps_socket(&self) -> PathBuf { self.root.join("run/ps.sock") }
+    fn ps_data_dir(&self) -> PathBuf { self.mountpoint().join("ps_data") }
     fn datadir(&self, name: &str) -> PathBuf { self.mountpoint().join("instances").join(name) }
     fn runtime(&self, name: &str) -> PathBuf { self.root.join("run").join(name) }
     fn snapshot_path(&self, name: &str) -> PathBuf { self.mountpoint().join("snapshots").join(name) }
@@ -118,6 +135,12 @@ impl Lab {
     }
     fn verify_storage(&self) -> Result<()> {
         ensure!(self.phase == "ready", "lab is not ready ({}); resources are retained for inspection", self.phase);
+        if self.pageserver {
+            let proc = self.pageserver_process.as_ref().context("pageserver process not recorded")?;
+            ensure!(server::is_pageserver_alive(proc)?, "mdb_pageserver is not alive");
+            protocol::ping(&self.ps_socket())?;
+            return Ok(());
+        }
         self.verify_mount()
     }
     fn verify_mount(&self) -> Result<()> {
@@ -147,7 +170,9 @@ impl Lab {
         ensure!(matches!(entry.phase.as_str(), "stopped" | "cloned" | "ready" | "starting"), "instance is {}; inspect retained resources before recovery", entry.phase);
         ensure!(!self.alive(name)?, "instance is already running");
         validate_datadir(&self.datadir(name))?;
-        server::configure(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity)?;
+        let tl_id = self.instances[name].timeline_id;
+        let ps_sock = self.pageserver.then(|| self.ps_socket());
+        server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, ps_sock.as_deref(), tl_id)?;
         let entry = self.instances.get_mut(name).unwrap();
         entry.phase = "starting".into();
         entry.process = None;
@@ -196,11 +221,26 @@ impl Lab {
         if was_running { self.stop(source)?; }
         let result = (|| -> Result<()> {
             validate_datadir(&self.datadir(source))?;
-            self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: false, lock_wait_ms: None, lock_held_ms: None });
-            self.save()?;
-            storage::snapshot(&self.datadir(source), &self.snapshot_path(name), true)?;
-            self.snapshots.get_mut(name).unwrap().phase = "ready".into();
-            self.save()
+            if self.pageserver {
+                let src_tl = self.instances[source].timeline_id.context("missing source timeline_id")?;
+                let snap_tl = self.next_timeline_id;
+                self.next_timeline_id += 1;
+                self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: false, lock_wait_ms: None, lock_held_ms: None, timeline_id: Some(snap_tl), branch_lsn: None });
+                self.save()?;
+                let branch_lsn = protocol::branch_create(&self.ps_socket(), src_tl, snap_tl, 0)?;
+                let spaces = protocol::list_spaces(&self.ps_socket(), snap_tl, branch_lsn)?;
+                storage::materialize_pageserver_dir(&self.datadir(source), &self.snapshot_path(name), &spaces, self.identity.uid, self.identity.gid)?;
+                let snap = self.snapshots.get_mut(name).unwrap();
+                snap.branch_lsn = Some(branch_lsn);
+                snap.phase = "ready".into();
+                self.save()
+            } else {
+                self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: false, lock_wait_ms: None, lock_held_ms: None, timeline_id: None, branch_lsn: None });
+                self.save()?;
+                storage::snapshot(&self.datadir(source), &self.snapshot_path(name), true)?;
+                self.snapshots.get_mut(name).unwrap().phase = "ready".into();
+                self.save()
+            }
         })();
         let restart = if was_running { self.start(source) } else { Ok(()) };
         eprintln!("offline shutdown/snapshot/restart: {} ms", started.elapsed().as_millis());
@@ -228,11 +268,26 @@ impl Lab {
                 "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','sys') AND TABLE_TYPE='BASE TABLE' AND ENGINE NOT IN ('InnoDB','Aria','MyISAM','CSV')")?;
             ensure!(engines.trim() == "0", "online snapshot contains an unsupported storage engine");
             validate_datadir(&self.datadir(source))?;
-            self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: true, lock_wait_ms: Some(wait_ms), lock_held_ms: None });
-            self.save()?;
-            guard.check_held()?;
-            storage::snapshot(&self.datadir(source), &self.snapshot_path(name), true)?;
-            guard.check_held()?;
+            if self.pageserver {
+                server::flush_innodb_dirty_pages(&self.binaries, &self.runtime(source), &self.identity)?;
+                let src_tl = self.instances[source].timeline_id.context("missing source timeline_id")?;
+                let snap_tl = self.next_timeline_id;
+                self.next_timeline_id += 1;
+                self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: true, lock_wait_ms: Some(wait_ms), lock_held_ms: None, timeline_id: Some(snap_tl), branch_lsn: None });
+                self.save()?;
+                guard.check_held()?;
+                let branch_lsn = protocol::branch_create(&self.ps_socket(), src_tl, snap_tl, 0)?;
+                let spaces = protocol::list_spaces(&self.ps_socket(), snap_tl, branch_lsn)?;
+                storage::materialize_pageserver_dir(&self.datadir(source), &self.snapshot_path(name), &spaces, self.identity.uid, self.identity.gid)?;
+                self.snapshots.get_mut(name).unwrap().branch_lsn = Some(branch_lsn);
+                guard.check_held()?;
+            } else {
+                self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: true, lock_wait_ms: Some(wait_ms), lock_held_ms: None, timeline_id: None, branch_lsn: None });
+                self.save()?;
+                guard.check_held()?;
+                storage::snapshot(&self.datadir(source), &self.snapshot_path(name), true)?;
+                guard.check_held()?;
+            }
             ensure!(self.alive(source)?, "source exited during online snapshot");
             Ok(())
         })();
@@ -259,11 +314,24 @@ impl Lab {
         storage::validate_name(&snapshot_name)?;
         self.capture(&snapshot_name, source, online)?;
         let marker = self.snapshots[&snapshot_name].marker.clone();
-        self.instances.insert(name.into(), Instance { marker, phase: "cloning".into(), process: None, origin: Some(snapshot_name.clone()) });
-        self.save()?;
-        storage::snapshot(&self.snapshot_path(&snapshot_name), &self.datadir(name), false)?;
-        storage::create_dir(&self.runtime(name), 0o700)?;
-        server::configure(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity)?;
+        if self.pageserver {
+            let snap_tl = self.snapshots[&snapshot_name].timeline_id.context("missing snapshot timeline_id")?;
+            let branch_tl = self.next_timeline_id;
+            self.next_timeline_id += 1;
+            self.instances.insert(name.into(), Instance { marker, phase: "cloning".into(), process: None, origin: Some(snapshot_name.clone()), timeline_id: Some(branch_tl) });
+            self.save()?;
+            let branch_lsn = protocol::branch_create(&self.ps_socket(), snap_tl, branch_tl, 0)?;
+            let spaces = protocol::list_spaces(&self.ps_socket(), branch_tl, branch_lsn)?;
+            storage::materialize_pageserver_dir(&self.snapshot_path(&snapshot_name), &self.datadir(name), &spaces, self.identity.uid, self.identity.gid)?;
+            storage::create_dir(&self.runtime(name), 0o700)?;
+            server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, Some(&self.ps_socket()), Some(branch_tl))?;
+        } else {
+            self.instances.insert(name.into(), Instance { marker, phase: "cloning".into(), process: None, origin: Some(snapshot_name.clone()), timeline_id: None });
+            self.save()?;
+            storage::snapshot(&self.snapshot_path(&snapshot_name), &self.datadir(name), false)?;
+            storage::create_dir(&self.runtime(name), 0o700)?;
+            server::configure(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity)?;
+        }
         self.instances.get_mut(name).unwrap().phase = "cloned".into();
         self.save()?;
         self.start(name)
@@ -287,6 +355,14 @@ impl Lab {
     }
     fn mount(&mut self) -> Result<()> {
         ensure!(matches!(self.phase.as_str(), "unmounted" | "mounting"), "explicit mount requires an unmounted or interrupted-mount lab");
+        if self.pageserver {
+            ensure!(self.instances.values().all(|instance| instance.phase == "stopped" && instance.process.is_none()), "lab has unresolved process state");
+            let ps_bin = pageserver_binary()?;
+            let ps_proc = server::start_pageserver(&ps_bin, &self.ps_socket(), &self.ps_data_dir(), &self.root.join("run"), &self.identity)?;
+            self.pageserver_process = Some(ps_proc);
+            self.phase = "ready".into();
+            return self.save();
+        }
         let image = self.root.join("disk.img");
         let meta = fs::symlink_metadata(&image)?;
         ensure!(meta.is_file() && meta.nlink() == 1 && meta.ino() == self.image_inode && meta.dev() == self.image_device, "image identity changed");
@@ -311,6 +387,14 @@ impl Lab {
         for (name, instance) in &self.instances {
             ensure!(instance.phase == "stopped" && !self.alive(name)?, "stop instance {name} before unmounting");
             ensure!(!self.runtime(name).join("server.sock").exists(), "socket still exists for {name}; inspect before unmounting");
+        }
+        if self.pageserver {
+            if let Some(ref proc) = self.pageserver_process {
+                server::stop_pageserver(proc, &self.ps_socket())?;
+            }
+            self.pageserver_process = None;
+            self.phase = "unmounted".into();
+            return self.save();
         }
         if storage::is_mounted(&self.mountpoint())? {
             self.verify_mount()?;
@@ -390,9 +474,30 @@ fn load(root: &Path) -> Result<LockedLab> {
     Ok(LockedLab { state, _lock: lock })
 }
 
+fn pageserver_binary() -> Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("mdb_pageserver");
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+            if let Some(parent) = dir.parent() {
+                let candidate2 = parent.join("mdb_pageserver");
+                if candidate2.exists() {
+                    return Ok(candidate2);
+                }
+            }
+        }
+    }
+    let fallback = PathBuf::from("/git/mdb-13/tools/pageserver/mdb_pageserver");
+    ensure!(fallback.exists(), "mdb_pageserver binary not found");
+    Ok(fallback)
+}
+
 struct InitOptions<'a> {
     root: &'a Path,
-    size_mib: u64,
+    size_mib: Option<u64>,
+    pageserver: bool,
     user: &'a str,
     server: &'a Path,
     install_db: &'a Path,
@@ -403,18 +508,67 @@ fn init(options: InitOptions<'_>) -> Result<()> {
     let root = canonical_new_root(options.root)?;
     let binaries = Binaries::discover(options.server, options.install_db, options.client)?;
     let identity = Identity::lookup(options.user)?;
-    for program in ["btrfs", "mkfs.btrfs", "losetup", "mount", "findmnt", "blkid"] {
-        storage::output(storage::command(program).arg("--version"))?;
+    if !options.pageserver {
+        for program in ["btrfs", "mkfs.btrfs", "losetup", "mount", "findmnt", "blkid"] {
+            storage::output(storage::command(program).arg("--version"))?;
+        }
     }
     storage::create_dir(&root, 0o711)?;
     let lock = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(root.join("lock"))?;
     lock.try_lock().map_err(|e| anyhow::anyhow!("cannot lock new lab: {e}"))?;
     storage::create_dir(&root.join("run"), 0o711)?;
     storage::create_dir(&root.join("fs"), 0o711)?;
+
+    if options.pageserver {
+        let ps_bin = pageserver_binary()?;
+        storage::create_dir(&root.join("fs/instances"), 0o711)?;
+        storage::create_dir(&root.join("fs/snapshots"), 0o700)?;
+        storage::create_dir(&root.join("fs/ps_data"), 0o700)?;
+        storage::create_dir(&root.join("fs/instances/main"), 0o700)?;
+        storage::create_dir(&root.join("run/main"), 0o700)?;
+        let root_meta = fs::symlink_metadata(&root)?;
+        let ps_proc = server::start_pageserver(&ps_bin, &root.join("run/ps.sock"), &root.join("fs/ps_data"), &root.join("run"), &identity)?;
+        let mut state = Lab {
+            format: 1,
+            root: root.clone(),
+            phase: "ready".into(),
+            pageserver: true,
+            pageserver_process: Some(ps_proc),
+            next_timeline_id: 2,
+            image_inode: root_meta.ino(),
+            image_device: root_meta.dev(),
+            filesystem_uuid: None,
+            loop_device: None,
+            binaries,
+            identity,
+            instances: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+        };
+        let ps_sock = state.ps_socket();
+        server::configure_with_ps(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity, Some(&ps_sock), Some(1))?;
+        server::initialize_with_ps(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity, Some(&ps_sock), Some(1))?;
+        let marker = fresh_id()?;
+        state.instances.insert("main".into(), Instance { marker: marker.clone(), phase: "starting".into(), process: None, origin: None, timeline_id: Some(1) });
+        state.save()?;
+        let process = server::start(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
+        state.instances.get_mut("main").unwrap().process = Some(process);
+        state.save()?;
+        server::wait_ready(state.instances["main"].process.as_ref().unwrap(), &state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
+        server::sql(&state.binaries, &state.runtime("main"), &state.identity,
+            &format!("CREATE DATABASE branchctl_meta; CREATE TABLE branchctl_meta.identity (id CHAR(36) PRIMARY KEY) ENGINE=InnoDB; INSERT INTO branchctl_meta.identity VALUES ('{marker}')"))?;
+        server::flush_innodb_dirty_pages(&state.binaries, &state.runtime("main"), &state.identity)?;
+        state.instances.get_mut("main").unwrap().phase = "ready".into();
+        state.save()?;
+        println!("{}", serde_json::to_string_pretty(&state.status()?)?);
+        return Ok(());
+    }
+
+    let size_mib = options.size_mib.context("--size-mib is required for Btrfs backend")?;
     let image = root.join("disk.img");
-    storage::allocate_image(&image, options.size_mib.checked_mul(1024 * 1024).context("image size overflow")?)?;
+    storage::allocate_image(&image, size_mib.checked_mul(1024 * 1024).context("image size overflow")?)?;
     let image_metadata = fs::symlink_metadata(&image)?;
     let mut state = Lab { format: 1, root: root.clone(), phase: "image-created".into(),
+        pageserver: false, pageserver_process: None, next_timeline_id: 0,
         image_inode: image_metadata.ino(), image_device: image_metadata.dev(),
         filesystem_uuid: None, loop_device: None, binaries, identity,
         instances: BTreeMap::new(), snapshots: BTreeMap::new() };
@@ -435,7 +589,7 @@ fn init(options: InitOptions<'_>) -> Result<()> {
     server::configure(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
     server::initialize(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
     let marker = fresh_id()?;
-    state.instances.insert("main".into(), Instance { marker: marker.clone(), phase: "starting".into(), process: None, origin: None });
+    state.instances.insert("main".into(), Instance { marker: marker.clone(), phase: "starting".into(), process: None, origin: None, timeline_id: None });
     state.phase = "ready".into();
     state.save()?;
     let process = server::start(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
@@ -453,7 +607,7 @@ fn init(options: InitOptions<'_>) -> Result<()> {
 fn execute(cli: Cli) -> Result<()> {
     ensure!(unsafe { libc::geteuid() } == 0, "the lab manager requires root for loop mounts; MariaDB runs as a separate unprivileged user");
     match cli.action {
-        Action::Init { size_mib, user, server, install_db, client } => init(InitOptions { root: &cli.root, size_mib, user: &user, server: &server, install_db: &install_db, client: &client }),
+        Action::Init { size_mib, pageserver, user, server, install_db, client } => init(InitOptions { root: &cli.root, size_mib, pageserver, user: &user, server: &server, install_db: &install_db, client: &client }),
         action => {
             let mut lab = load(&cli.root)?;
             match action {

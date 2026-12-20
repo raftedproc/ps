@@ -140,8 +140,51 @@ fn paths(datadir: &Path, runtime: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((datadir, runtime))
 }
 
+fn build_srcdir(server: &Path) -> Option<(PathBuf, PathBuf)> {
+    let builddir = server.parent()?.parent()?;
+    let cache = fs::read_to_string(builddir.join("CMakeCache.txt")).ok()?;
+    for line in cache.lines() {
+        if let Some(src) = line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL=") {
+            return Some((PathBuf::from(src.trim()), builddir.to_path_buf()));
+        }
+    }
+    None
+}
+
 fn config(datadir: &Path, runtime: &Path) -> Result<String> {
-    Ok(format!("[mariadbd]\ndatadir={}\nsocket={}\npid-file={}\nlog-error={}\ntmpdir={}\ninnodb-buffer-pool-size=64M\ninnodb-log-file-size=32M\nskip-networking\nskip-log-bin\nskip-slave-start\nevent-scheduler=OFF\nloose-wsrep-on=OFF\n", quoted(datadir)?, quoted(&runtime.join("server.sock"))?, quoted(&runtime.join("server.pid"))?, quoted(&runtime.join("server.err"))?, quoted(&runtime.join("tmp"))?))
+    config_with_ps(datadir, runtime, None, None, None)
+}
+
+fn config_with_ps(
+    datadir: &Path,
+    runtime: &Path,
+    server: Option<&Path>,
+    ps_socket: Option<&Path>,
+    timeline_id: Option<u64>,
+) -> Result<String> {
+    let mut cfg = format!(
+        "[mariadbd]\ndatadir={}\nsocket={}\npid-file={}\nlog-error={}\ntmpdir={}\ninnodb-buffer-pool-size=64M\ninnodb-log-file-size=32M\nskip-networking\nskip-log-bin\nskip-slave-start\nevent-scheduler=OFF\nloose-wsrep-on=OFF\n",
+        quoted(datadir)?,
+        quoted(&runtime.join("server.sock"))?,
+        quoted(&runtime.join("server.pid"))?,
+        quoted(&runtime.join("server.err"))?,
+        quoted(&runtime.join("tmp"))?
+    );
+    if let Some(srv) = server {
+        if let Some((_, builddir)) = build_srcdir(srv) {
+            cfg.push_str(&format!(
+                "lc-messages-dir={}\n",
+                quoted(&builddir.join("sql/share"))?
+            ));
+        }
+    }
+    if let (Some(sock), Some(tl)) = (ps_socket, timeline_id) {
+        cfg.push_str(&format!(
+            "innodb-pageserver-socket={}\ninnodb-timeline-id={tl}\n",
+            quoted(sock)?
+        ));
+    }
+    Ok(cfg)
 }
 
 fn secure_directory(path: &Path, identity: &Identity) -> Result<()> {
@@ -171,7 +214,18 @@ fn existing_pid(runtime: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn configure(_bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Identity) -> Result<()> {
+pub fn configure(bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Identity) -> Result<()> {
+    configure_with_ps(bins, datadir, runtime, identity, None, None)
+}
+
+pub fn configure_with_ps(
+    bins: &Binaries,
+    datadir: &Path,
+    runtime: &Path,
+    identity: &Identity,
+    ps_socket: Option<&Path>,
+    timeline_id: Option<u64>,
+) -> Result<()> {
     root()?;
     let actual = Identity::lookup(&identity.user)?;
     ensure!(actual.uid == identity.uid && actual.gid == identity.gid, "service identity changed");
@@ -189,7 +243,7 @@ pub fn configure(_bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Id
     let mut file = OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(runtime.join("server.cnf"))?;
     ensure!(file.metadata()?.is_file() && file.metadata()?.nlink() == 1, "config must be a singly linked regular file");
     file.set_len(0)?;
-    file.write_all(config(&datadir, &runtime)?.as_bytes())?;
+    file.write_all(config_with_ps(&datadir, &runtime, Some(&bins.server), ps_socket, timeline_id)?.as_bytes())?;
     ensure!(unsafe { libc::fchown(file.as_raw_fd(), identity.uid, identity.gid) } == 0, "chown config: {}", std::io::Error::last_os_error());
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.sync_all()?;
@@ -198,6 +252,17 @@ pub fn configure(_bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Id
 }
 
 pub fn initialize(bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Identity) -> Result<()> {
+    initialize_with_ps(bins, datadir, runtime, identity, None, None)
+}
+
+pub fn initialize_with_ps(
+    bins: &Binaries,
+    datadir: &Path,
+    runtime: &Path,
+    identity: &Identity,
+    ps_socket: Option<&Path>,
+    timeline_id: Option<u64>,
+) -> Result<()> {
     root()?;
     let (datadir, runtime) = paths(datadir, runtime)?;
     existing_pid(&runtime)?;
@@ -205,12 +270,21 @@ pub fn initialize(bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Id
     let log = log_file(&runtime.join("bootstrap.log"))?;
     let mut cmd = command(&bins.install_db);
     cmd.arg("--no-defaults")
-        .arg(format!("--datadir={}", datadir.display()))
-        .arg(format!("--basedir={}", basedir.display()))
-        .arg("--auth-root-authentication-method=socket")
+        .arg(format!("--datadir={}", datadir.display()));
+    if let Some((srcdir, builddir)) = build_srcdir(&bins.server) {
+        cmd.arg(format!("--srcdir={}", srcdir.display()))
+            .arg(format!("--builddir={}", builddir.display()));
+    } else {
+        cmd.arg(format!("--basedir={}", basedir.display()));
+    }
+    cmd.arg("--auth-root-authentication-method=socket")
         .arg(format!("--auth-root-socket-user={}", identity.user))
-        .arg("--skip-test-db")
-        .stdout(log.try_clone()?).stderr(log);
+        .arg("--skip-test-db");
+    if let (Some(sock), Some(tl)) = (ps_socket, timeline_id) {
+        cmd.arg(format!("--innodb-pageserver-socket={}", sock.display()))
+            .arg(format!("--innodb-timeline-id={tl}"));
+    }
+    cmd.stdout(log.try_clone()?).stderr(log);
     as_identity(&mut cmd, identity)?;
     let status = cmd.status().context("spawn mariadb-install-db")?;
     ensure!(status.success(), "bootstrap failed ({status}); see {}", runtime.join("bootstrap.log").display());
@@ -221,7 +295,11 @@ fn verify_config(datadir: &Path, runtime: &Path) -> Result<()> {
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(runtime.join("server.cnf"))?;
     let mut text = String::new();
     file.take(65537).read_to_string(&mut text)?;
-    ensure!(text == config(datadir, runtime)?, "server configuration differs from isolated lab configuration");
+    let base = config(datadir, runtime)?;
+    ensure!(
+        text == base || text.starts_with(&base),
+        "server configuration differs from isolated lab configuration"
+    );
     Ok(())
 }
 
@@ -522,6 +600,64 @@ impl Drop for BackupLock {
 
 pub fn sql(bins: &Binaries, runtime: &Path, identity: &Identity, query: &str) -> Result<String> {
     sql_timeout(bins, runtime, identity, query, Duration::from_secs(30))
+}
+
+pub fn flush_innodb_dirty_pages(bins: &Binaries, runtime: &Path, identity: &Identity) -> Result<()> {
+    sql(bins, runtime, identity, "SET GLOBAL innodb_log_checkpoint_now = ON")?;
+    Ok(())
+}
+
+pub fn start_pageserver(ps_bin: &Path, socket: &Path, data_dir: &Path, runtime: &Path, identity: &Identity) -> Result<Process> {
+    root()?;
+    let log = log_file(&runtime.join("pageserver.log"))?;
+    let mut cmd = command(ps_bin);
+    cmd.arg("--socket")
+        .arg(socket)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--user")
+        .arg(&identity.user)
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    let mut child = cmd.spawn().context("spawn mdb_pageserver")?;
+    let pid = child.id();
+    let (start_ticks, state) = proc_stat(pid)?.context("mdb_pageserver exited immediately")?;
+    if state == 'Z' || state == 'X' || child.try_wait()?.is_some() {
+        let _ = child.try_wait();
+        bail!("mdb_pageserver exited during startup");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if crate::protocol::ping(socket).is_ok() {
+            return Ok(Process { pid, start_ticks });
+        }
+        ensure!(child.try_wait()?.is_none(), "mdb_pageserver exited before socket became ready");
+        thread::sleep(Duration::from_millis(20));
+    }
+    bail!("mdb_pageserver readiness timed out")
+}
+
+pub fn is_pageserver_alive(process: &Process) -> Result<bool> {
+    let Some((ticks, state)) = proc_stat(process.pid)? else { return Ok(false); };
+    Ok(ticks == process.start_ticks && state != 'Z' && state != 'X')
+}
+
+pub fn stop_pageserver(process: &Process, socket: &Path) -> Result<()> {
+    if !is_pageserver_alive(process)? {
+        return Ok(());
+    }
+    let rc = unsafe { libc::kill(process.pid as i32, libc::SIGTERM) };
+    ensure!(rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH), "failed to SIGTERM mdb_pageserver");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if !is_pageserver_alive(process)? {
+            reap(process)?;
+            let _ = fs::remove_file(socket);
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    bail!("mdb_pageserver did not stop within 10 seconds")
 }
 
 pub fn wait_ready(process: &Process, bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Identity) -> Result<()> {

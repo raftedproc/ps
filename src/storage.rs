@@ -241,6 +241,117 @@ pub fn snapshot(source: &Path, dest: &Path, read_only: bool) -> Result<()> {
     Ok(())
 }
 
+fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    let rc = unsafe { libc::lchown(cpath.as_ptr(), uid, gid) };
+    ensure!(
+        rc == 0,
+        "chown {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+fn copy_thin_tree(src: &Path, dst: &Path, uid: u32, gid: u32) -> Result<()> {
+    create_dir(dst, 0o700)?;
+    chown_path(dst, uid, gid)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "symlink in datadir is unsupported: {}",
+            entry.path().display()
+        );
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let dst_path = dst.join(&name);
+        if meta.is_dir() {
+            copy_thin_tree(&entry.path(), &dst_path, uid, gid)?;
+        } else if meta.is_file() {
+            if name_str == "ibdata1"
+                || name_str == "ib_buffer_pool"
+                || name_str.starts_with("undo")
+                || name_str.ends_with(".ibd")
+            {
+                continue;
+            }
+            fs::copy(entry.path(), &dst_path)
+                .with_context(|| format!("copy {} to {}", entry.path().display(), dst_path.display()))?;
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
+            chown_path(&dst_path, uid, gid)?;
+        }
+    }
+    sync_dir(dst)
+}
+
+pub fn materialize_pageserver_dir(
+    source: &Path,
+    dest: &Path,
+    spaces: &[crate::protocol::SpaceSnapshot],
+    uid: u32,
+    gid: u32,
+) -> Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => bail!("destination already exists: {}", dest.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    copy_thin_tree(source, dest, uid, gid)?;
+    for sp in spaces {
+        let rel = sp.rel_path.trim_start_matches(['.', '/']);
+        ensure!(!rel.is_empty(), "empty tablespace relative path");
+        let rel_path = Path::new(rel);
+        ensure!(
+            rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "unsafe tablespace relative path: {}",
+            sp.rel_path
+        );
+        let target = dest.join(rel_path);
+        if let Some(parent_dir) = target.parent() {
+            if !parent_dir.exists() {
+                create_dir(parent_dir, 0o700)?;
+                chown_path(parent_dir, uid, gid)?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o660)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&target)
+            .with_context(|| format!("create sparse stub {}", target.display()))?;
+        file.write_all(&sp.page0)?;
+        let min_bytes = if sp.space_id == 0 {
+            12 * 1024 * 1024
+        } else {
+            16384
+        };
+        let size_bytes = (u64::from(sp.size_in_pages) * 16384).max(min_bytes);
+        let rc = unsafe { libc::ftruncate(file.as_raw_fd(), libc::off_t::try_from(size_bytes)?) };
+        ensure!(
+            rc == 0,
+            "ftruncate {}: {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        );
+        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        ensure!(
+            rc == 0,
+            "fchown {}: {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        );
+        file.sync_all()?;
+    }
+    sync_dir(dest)?;
+    sync_dir(parent(dest)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
