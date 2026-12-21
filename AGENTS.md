@@ -35,3 +35,20 @@ Online snapshots include redo/undo/Aria logs and require ordinary engine crash r
 Never touch the system MariaDB service, host config, existing disks, unrelated mounts, loops or processes. Never auto-create device nodes, force-kill a server, force-unmount, delete a branch/image, reformat, or roll back storage without specific approval. Failed operations retain resources and report their state. Explicit `mount`/`unmount` retries reconcile recorded loop/mount progress; a failed server startup may be retried after its cause is fixed and no matching server is alive. Interrupted init or cloning still requires manual inspection; do not overwrite manifests to hide failures. Do not install packages/components without approval. Do not add or remove code comments unless requested.
 
 Btrfs snapshots are not backups. Monitor both outer filesystem space and inner Btrfs data/metadata usage. Loop-backed tests establish functionality, not production performance or power-loss durability. Tests must distinguish clean shutdown, process crash recovery and actual host/power failure. Mid-snapshot manager/client failure, END failure, destructive disk exhaustion, power-loss durability and general automatic reconciliation of interrupted setup are not established by the current acceptance tests. Online snapshot errors must release the backup session, preserve failed artifacts and leave the source running; never silently fall back to offline restart.
+
+## Pageserver backend (`--pageserver`, MVP-1 & MVP-2)
+
+- **Binaries**: `Cargo.toml` builds both `branchctl` (`src/main.rs`) and `mdb_pageserver` (`src/pageserver.rs`), sharing the little-endian wire protocol in `src/protocol.rs` and `/git/mdb-13/storage/innobase/include/pageserver_protocol.h`.
+- **Patched MariaDB 13.2 (`/git/mdb-13` / `/git/BuildOf_mdb-13`)**:
+  - InnoDB hooks live in `storage/innobase/{include/pageserver_protocol.h,include/ps0client.h,os/ps0client.cc,buf/buf0flu.cc,fil/fil0fil.cc,fsp/fsp0file.cc,fsp/fsp0sysspace.cc,os/os0file.cc,srv/srv0srv.cc,handler/ha_innodb.cc}`.
+  - Startup options: `--innodb-pageserver-socket=<path>`, `--innodb-timeline-id=<u64>`, `--innodb-read-lsn=<u64>`.
+  - Local `.ibd`, `ibdata1`, and `undo*` files are created/extended as `ftruncate` sparse stubs containing only page 0 (`FSP_HDR`, 16 KiB); pages `> 0` are served from and flushed to `mdb_pageserver`.
+  - Fast incremental rebuild of patched `mariadbd` in `/git/BuildOf_mdb-13` (without full CMake reconfiguration): compile only modified `.cc` files in `storage/innobase/` using the flags in `/git/BuildOf_mdb-13/storage/innobase/CMakeFiles/innobase.dir/flags.make`, update `libinnobase.a` with `ar r` + `ranlib`, and run `(cd /git/BuildOf_mdb-13/sql && sh CMakeFiles/mariadbd.dir/link.txt)`.
+- **MVP-2 features**:
+  - `mdb_pageserver` keeps 16-byte `PageSlice` descriptors in memory and reads payloads from `<root>/fs/ps_data/pageserver.wal` via `FileExt::read_exact_at` (`pread`).
+  - Modified pages on the same timeline are stored as byte-range deltas (`WAL_REC_PUT_PAGE_DELTA`) when `< 50%` of page size and chain depth `< 8`.
+  - InnoDB DDL (`create`, `delete_table`, `rename_table`, `innodb_notify_tabledef_changed`) versions `.frm` schemas in `mdb_pageserver` (`PS_OP_PUT_FRM` / `PS_OP_LIST_FRMS`).
+  - `branchctl` supports `--pageserver` on `init`, `--lsn <u64>` on `snapshot` and `branch create` for Point-in-Time branching across DML/DDL, `branchctl compact` (`PS_OP_COMPACT`), and exposes `timeline_id` + `max_lsn` in `branchctl status`.
+- **Verification**:
+  - `export PATH="/root/.cargo/bin:$PATH" && RUSTFLAGS='-D warnings' cargo test --locked`
+  - `export PATH="/root/.cargo/bin:$PATH" && cargo test --locked --test pageserver -- --ignored --nocapture`
