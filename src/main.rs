@@ -48,6 +48,11 @@ enum Action {
         lsn: Option<u64>,
     },
     Branch { #[command(subcommand)] action: BranchAction },
+    Sql {
+        #[arg(value_parser = parse_name)]
+        name: String,
+        query: String,
+    },
     Compact,
     List,
     Status,
@@ -642,6 +647,14 @@ fn execute(cli: Cli) -> Result<()> {
                 Action::Stop { name } => lab.state.stop(&name)?,
                 Action::Snapshot { name, from, online, lsn } => lab.state.capture(&name, &from, online, lsn)?,
                 Action::Branch { action: BranchAction::Create { name, from, online, lsn } } => lab.state.branch(&name, &from, online, lsn)?,
+                Action::Sql { name, query } => {
+                    ensure!(lab.state.alive(&name)?, "instance {name} is not running");
+                    let out = server::sql(&lab.state.binaries, &lab.state.runtime(&name), &lab.state.identity, &query)?;
+                    if !out.is_empty() {
+                        println!("{out}");
+                    }
+                    return Ok(());
+                }
                 Action::Compact => lab.state.compact()?,
                 Action::Mount => lab.state.mount()?,
                 Action::Unmount => lab.state.unmount()?,
