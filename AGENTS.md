@@ -49,6 +49,11 @@ Btrfs snapshots are not backups. Monitor both outer filesystem space and inner B
   - Modified pages on the same timeline are stored as byte-range deltas (`WAL_REC_PUT_PAGE_DELTA`) when `< 50%` of page size and chain depth `< 8`.
   - InnoDB DDL (`create`, `delete_table`, `rename_table`, `innodb_notify_tabledef_changed`) versions `.frm` schemas in `mdb_pageserver` (`PS_OP_PUT_FRM` / `PS_OP_LIST_FRMS`).
   - `branchctl` supports `--pageserver` on `init`, `--lsn <u64>` on `snapshot` and `branch create` for Point-in-Time branching across DML/DDL, `branchctl compact` (`PS_OP_COMPACT`), and exposes `timeline_id` + `max_lsn` in `branchctl status`.
+- **Aurora mode (MVP-3)**:
+  - Enabled by default on `--pageserver` (`--innodb-pageserver-aurora=1`): `mtr_t::commit_log` stages physical redo operations (`PS_PHYS_INIT_PAGE`, `PS_PHYS_WRITE`, `PS_PHYS_MEMSET`, `PS_PHYS_MEMMOVE`) and flushes them along with the active `trx_sys` `ReadView` snapshot via `PS_OP_PUT_REDO`, while `fil_space_t::io` performs Virtual Clean Release (`put_page_calls == 0` for dirty buffer pool pages).
+  - Online branching on `--pageserver` executes directly against `mdb_pageserver` (`0 ms` lock wait, no `BACKUP STAGE`), and crashed instances or new branches recover in `0 ms` of Redo scan via a 0-byte `ib_logfile0` and Undo rollback (`trx_rollback_active`).
+  - `branchctl replica create <NAME> --of <PRIMARY>` launches an Aurora Read Replica (`--read-only=1 --innodb-pageserver-replica=1`) sharing the primary's `timeline_id`, polling page invalidations and `ReadView` updates via `PS_OP_POLL_UPDATES`.
 - **Verification**:
   - `export PATH="/root/.cargo/bin:$PATH" && RUSTFLAGS='-D warnings' cargo test --locked`
   - `export PATH="/root/.cargo/bin:$PATH" && cargo test --locked --test pageserver -- --ignored --nocapture`
+  - `export PATH="/root/.cargo/bin:$PATH" && cargo test --locked --test aurora -- --ignored --nocapture`
