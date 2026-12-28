@@ -22,21 +22,21 @@
 ## Шаг 2. Перехват Redo-записи и Virtual Clean Release в InnoDB
 
 1. **`storage/innobase/mtr/mtr0mtr.cc`**:
-   - В `mtr_t::set_log_mode()`: если `ps_aurora_mode_enabled()` и режим равен `MTR_LOG_NO_REDO`, игнорировать отключение redo для постоянных таблиц, оставляя `MTR_LOG_ALL`.
-2. **`storage/innobase/log/log0log.cc`**:
-   - В `log_t::write_buf()`: при `ps_aurora_mode_enabled()` передавать сформированный буфер мини-транзакций `[write_lsn .. lsn]` в `ps_put_redo(...)`.
-3. **`storage/innobase/buf/buf0flu.cc`**:
-   - При `ps_aurora_mode_enabled()` отключить Doublewrite Buffer (`srv_use_doublewrite_buf = false`).
-   - В `buf_flush_page()`: убедиться, что `bpage->newest_modification() <= log_sys.get_flushed_lsn()`, после чего завершить виртуальный сброс (`buf_page_io_complete` / снятие `oldest_modification`) без отправки 16 КБ страницы по сети.
+   - В `mtr_t::commit_log()` и `mtr_t::release_unlogged()`: при `ps_aurora_mode_enabled()` помещать изменённые страницы постоянных табличных пространств в коалесцирующий буфер `ps_stage_redo_page(...)`.
+2. **`storage/innobase/trx/trx0trx.cc`, `handler/ha_innodb.cc` и `buf/buf0flu.cc`**:
+   - На границах SQL-стейтментов (`ha_innobase::external_lock` при `F_UNLCK`), коммите транзакций (`trx_t::commit_in_memory`) и чекпоинтах (`buf_flush_sync_batch`) отправлять накопленный батч через `ps_flush_redo_up_to(...)`.
+3. **`storage/innobase/fil/fil0fil.cc` и `log/log0log.cc`**:
+   - В `fil_space_t::io()`: для страниц `logical_page_no > 0`, уже находящихся в `ps_has_shadow_page`, выполнять `Virtual Clean Release` без отправки 16 КБ страницы по сети.
+   - В `log_t::flush()`: пропускать физический `log.flush()` локального `ib_logfile0` в режиме Aurora.
 
 ---
 
-## Шаг 3. Поддержка Aurora Read Replica (`buf0lru.cc` и `read0read.cc`)
+## Шаг 3. Поддержка Aurora Read Replica (`os/ps0client.cc` и `read/read0read.cc`)
 
-1. В `storage/innobase/buf/buf0lru.cc` добавить хелпер `buf_page_invalidate_from_pageserver(page_id_t id)`:
-   - Находит страницу в `buf_pool.page_hash`. Если страница есть и `buf_fix_count == 0`, освобождает её из `buf_pool`, чтобы следующее чтение подтянуло свежую страницу из `mdb_pageserver`. Если `buf_fix_count > 0`, ставит отметку для немедленного освобождения при `unfix`.
-2. В `storage/innobase/read/read0read.cc` (`ReadView::open`):
-   - Если сервер запущен как Read Replica (`srv_read_only_mode && ps_aurora_mode_enabled()`), перед открытием `ReadView` синхронизироваться с последним снимком из `ps_poll_updates(...)`, копируя `m_low_limit_id`, `m_up_limit_id` и список активных `m_ids`.
+1. В `storage/innobase/os/ps0client.cc` (`ps_replica_poll_and_sync_view`):
+   - Вызывать `PS_OP_POLL_UPDATES`, для каждой инвалидированной страницы `(space_id, page_no)`, присутствующей в `buf_pool.page_hash`, подтягивать актуальный 16 КБ фрейм из `mdb_pageserver` и обновлять `bpage->frame` под `bpage->lock.x_lock()`.
+2. В `storage/innobase/read/read0read.cc` (`ReadViewBase::snapshot` и `trx_sys_t::clone_oldest_view`):
+   - Если сервер запущен как Read Replica (`ps_replica_mode_enabled()`), перед открытием `ReadView` синхронизироваться со снимком из `ps_replica_poll_and_sync_view(...)`, а на Primary ограничивать `clone_oldest_view` значением `ps_get_min_replica_trx_id()`.
 
 ---
 

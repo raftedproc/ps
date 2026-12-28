@@ -129,7 +129,7 @@ pub struct PageSlice {
      * для обычных страниц (`page_no > 0`) **сетевой вызов `ps_put_page` пропускается целиком** — вместо него сразу вызывается `buf_page_io_complete(bpage)` / `flush_complete()`, который снимает `oldest_modification = 0` и удаляет страницу из `flush_list` за 0 наносекунд I/O!
      * для `page_no == 0` (`FSP_HDR`) дополнительно обновляется локальный размер sparse-заглушки, если `FSP_SIZE` вырос.
 - **Обработка `MTR_LOG_NO_REDO` (`storage/innobase/mtr/mtr0mtr.cc`)**:
-  - Когда `ps_aurora_mode_enabled() == true`, вызов `mtr_t::set_log_mode(MTR_LOG_NO_REDO)` для постоянных табличных пространств (`!space->is_temporary()`) остаётся в режиме `MTR_LOG_ALL`. Это гарантирует, что bulk-load и `ALTER TABLE ... ALGORITHM=INPLACE` всегда проходят через Redo-поток в `mdb_pageserver`.
+  - Когда `ps_aurora_mode_enabled() == true`, в `mtr_t::release_unlogged()` модифицированные страницы постоянных табличных пространств (`block->page.id().space() < SRV_TMP_SPACE_ID`) штампуются текущим `log_sys.get_lsn()` и передаются в `ps_stage_redo_page(...)`. Это гарантирует, что bulk-load и `ALTER TABLE ... ALGORITHM=INPLACE` всегда проходят через Redo-поток в `mdb_pageserver` без генерации лишнего локального redo-лога.
 
 ### 3.2. Мгновенный старт (`0 с` Redo Recovery) и откат незакоммиченных транзакций по Undo
 Когда `mariadbd` стартует в режиме Aurora на ветке `timeline_id` (после `SIGKILL` Primary или при создании новой ветки на произвольном `target_lsn`):

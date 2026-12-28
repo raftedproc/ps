@@ -40,8 +40,8 @@ Btrfs snapshots are not backups. Monitor both outer filesystem space and inner B
 
 - **Binaries**: `Cargo.toml` builds both `branchctl` (`src/main.rs`) and `mdb_pageserver` (`src/pageserver.rs`), sharing the little-endian wire protocol in `src/protocol.rs` and `/git/mdb-13/storage/innobase/include/pageserver_protocol.h`.
 - **Patched MariaDB 13.2 (`/git/mdb-13` / `/git/BuildOf_mdb-13`)**:
-  - InnoDB hooks live in `storage/innobase/{include/pageserver_protocol.h,include/ps0client.h,os/ps0client.cc,buf/buf0flu.cc,fil/fil0fil.cc,fsp/fsp0file.cc,fsp/fsp0sysspace.cc,os/os0file.cc,srv/srv0srv.cc,handler/ha_innodb.cc}`.
-  - Startup options: `--innodb-pageserver-socket=<path>`, `--innodb-timeline-id=<u64>`, `--innodb-read-lsn=<u64>`.
+  - InnoDB hooks live in `storage/innobase/{include/pageserver_protocol.h,include/ps0client.h,os/ps0client.cc,buf/buf0flu.cc,fil/fil0fil.cc,fsp/fsp0file.cc,fsp/fsp0sysspace.cc,log/log0log.cc,mtr/mtr0mtr.cc,os/os0file.cc,read/read0read.cc,srv/srv0srv.cc,srv/srv0start.cc,trx/trx0trx.cc,handler/ha_innodb.cc}`.
+  - Startup options: `--innodb-pageserver-socket=<path>`, `--innodb-timeline-id=<u64>`, `--innodb-read-lsn=<u64>`, `--innodb-pageserver-aurora=<0|1>`, `--innodb-pageserver-replica=<0|1>`, `--innodb-pageserver-staged-pages=<ulong>`.
   - Local `.ibd`, `ibdata1`, and `undo*` files are created/extended as `ftruncate` sparse stubs containing only page 0 (`FSP_HDR`, 16 KiB); pages `> 0` are served from and flushed to `mdb_pageserver`.
   - Fast incremental rebuild of patched `mariadbd` in `/git/BuildOf_mdb-13` (without full CMake reconfiguration): compile only modified `.cc` files in `storage/innobase/` using the flags in `/git/BuildOf_mdb-13/storage/innobase/CMakeFiles/innobase.dir/flags.make`, update `libinnobase.a` with `ar r` + `ranlib`, and run `(cd /git/BuildOf_mdb-13/sql && sh CMakeFiles/mariadbd.dir/link.txt)`.
 - **MVP-2 features**:
