@@ -152,7 +152,7 @@ fn build_srcdir(server: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn config(datadir: &Path, runtime: &Path) -> Result<String> {
-    config_with_ps(datadir, runtime, None, None, None)
+    config_with_ps(datadir, runtime, None, None, None, false)
 }
 
 fn config_with_ps(
@@ -161,6 +161,7 @@ fn config_with_ps(
     server: Option<&Path>,
     ps_socket: Option<&Path>,
     timeline_id: Option<u64>,
+    replica: bool,
 ) -> Result<String> {
     let mut cfg = format!(
         "[mariadbd]\ndatadir={}\nsocket={}\npid-file={}\nlog-error={}\ntmpdir={}\ninnodb-buffer-pool-size=64M\ninnodb-log-file-size=32M\nskip-networking\nskip-log-bin\nskip-slave-start\nevent-scheduler=OFF\nloose-wsrep-on=OFF\n",
@@ -180,9 +181,12 @@ fn config_with_ps(
     }
     if let (Some(sock), Some(tl)) = (ps_socket, timeline_id) {
         cfg.push_str(&format!(
-            "innodb-pageserver-socket={}\ninnodb-timeline-id={tl}\n",
+            "innodb-pageserver-socket={}\ninnodb-timeline-id={tl}\ninnodb-pageserver-aurora=1\n",
             quoted(sock)?
         ));
+        if replica {
+            cfg.push_str("read-only=1\ninnodb-pageserver-replica=1\ninnodb-adaptive-hash-index=0\n");
+        }
     }
     Ok(cfg)
 }
@@ -215,7 +219,7 @@ fn existing_pid(runtime: &Path) -> Result<()> {
 }
 
 pub fn configure(bins: &Binaries, datadir: &Path, runtime: &Path, identity: &Identity) -> Result<()> {
-    configure_with_ps(bins, datadir, runtime, identity, None, None)
+    configure_with_ps(bins, datadir, runtime, identity, None, None, false)
 }
 
 pub fn configure_with_ps(
@@ -225,6 +229,7 @@ pub fn configure_with_ps(
     identity: &Identity,
     ps_socket: Option<&Path>,
     timeline_id: Option<u64>,
+    replica: bool,
 ) -> Result<()> {
     root()?;
     let actual = Identity::lookup(&identity.user)?;
@@ -243,7 +248,7 @@ pub fn configure_with_ps(
     let mut file = OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(runtime.join("server.cnf"))?;
     ensure!(file.metadata()?.is_file() && file.metadata()?.nlink() == 1, "config must be a singly linked regular file");
     file.set_len(0)?;
-    file.write_all(config_with_ps(&datadir, &runtime, Some(&bins.server), ps_socket, timeline_id)?.as_bytes())?;
+    file.write_all(config_with_ps(&datadir, &runtime, Some(&bins.server), ps_socket, timeline_id, replica)?.as_bytes())?;
     ensure!(unsafe { libc::fchown(file.as_raw_fd(), identity.uid, identity.gid) } == 0, "chown config: {}", std::io::Error::last_os_error());
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.sync_all()?;

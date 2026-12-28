@@ -301,18 +301,18 @@ fn copy_thin_tree(
             {
                 continue;
             }
-            if historical_lsn && name_str == "ib_logfile0" {
-                let f = OpenOptions::new()
+            if name_str == "ib_logfile0" {
+                let _f = OpenOptions::new()
                     .write(true)
                     .create(true)
                     .truncate(true)
                     .mode(0o660)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&dst_path)?;
-                f.sync_all()?;
                 chown_path(&dst_path, uid, gid)?;
                 continue;
             }
+            let _ = historical_lsn;
             if use_versioned_frms && in_user_schema && name_str.ends_with(".frm") {
                 continue;
             }
@@ -322,7 +322,7 @@ fn copy_thin_tree(
             chown_path(&dst_path, uid, gid)?;
         }
     }
-    sync_dir(dst)
+    Ok(())
 }
 
 pub fn materialize_pageserver_dir(
@@ -385,7 +385,6 @@ pub fn materialize_pageserver_dir(
                     .mode(0o660)
                     .open(&db_opt)?;
                 opt_file.write_all(b"default-character-set=utf8mb4\ndefault-collation=utf8mb4_uca1400_ai_ci\n")?;
-                opt_file.sync_all()?;
                 chown_path(&db_opt, uid, gid)?;
             }
         }
@@ -405,7 +404,6 @@ pub fn materialize_pageserver_dir(
             target.display(),
             std::io::Error::last_os_error()
         );
-        file.sync_all()?;
     }
     for sp in spaces {
         let rel = sp.rel_path.trim_start_matches(['.', '/']);
@@ -454,7 +452,6 @@ pub fn materialize_pageserver_dir(
             target.display(),
             std::io::Error::last_os_error()
         );
-        file.sync_all()?;
     }
     sync_dir(dest)?;
     sync_dir(parent(dest)?)

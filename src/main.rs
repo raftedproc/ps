@@ -48,6 +48,7 @@ enum Action {
         lsn: Option<u64>,
     },
     Branch { #[command(subcommand)] action: BranchAction },
+    Replica { #[command(subcommand)] action: ReplicaAction },
     Sql {
         #[arg(value_parser = parse_name)]
         name: String,
@@ -69,6 +70,14 @@ enum BranchAction {
         online: bool,
         #[arg(long, help = "Branch/snapshot at a specific historical LSN (Pageserver backend only)")]
         lsn: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReplicaAction {
+    Create {
+        #[arg(value_parser = parse_name)] name: String,
+        #[arg(long, default_value = "main", value_parser = parse_name)] of: String,
     },
 }
 
@@ -108,6 +117,8 @@ struct Instance {
     origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeline_id: Option<u64>,
+    #[serde(default)]
+    replica: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -179,10 +190,19 @@ impl Lab {
         let entry = self.instances.get(name).context("unknown instance")?;
         ensure!(matches!(entry.phase.as_str(), "stopped" | "cloned" | "ready" | "starting"), "instance is {}; inspect retained resources before recovery", entry.phase);
         ensure!(!self.alive(name)?, "instance is already running");
+        let crashed = entry.process.is_some();
+        let is_replica = entry.replica;
         validate_datadir(&self.datadir(name))?;
+        if self.pageserver && crashed {
+            let log_path = self.datadir(name).join("ib_logfile0");
+            if log_path.exists() {
+                let f = OpenOptions::new().write(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&log_path)?;
+                f.sync_all()?;
+            }
+        }
         let tl_id = self.instances[name].timeline_id;
         let ps_sock = self.pageserver.then(|| self.ps_socket());
-        server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, ps_sock.as_deref(), tl_id)?;
+        server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, ps_sock.as_deref(), tl_id, is_replica)?;
         let entry = self.instances.get_mut(name).unwrap();
         entry.phase = "starting".into();
         entry.process = None;
@@ -269,6 +289,22 @@ impl Lab {
         self.verify_binaries()?;
         ensure!(self.binaries.version == "13.2.2", "online snapshots are currently supported only for the verified MariaDB 13.2.2 version");
         ensure!(self.instances[source].phase == "ready" && self.alive(source)?, "online snapshot requires a running ready source");
+        if self.pageserver {
+            validate_datadir(&self.datadir(source))?;
+            let src_tl = self.instances[source].timeline_id.context("missing source timeline_id")?;
+            let snap_tl = self.next_timeline_id;
+            self.next_timeline_id += 1;
+            self.snapshots.insert(name.into(), Snapshot { source: source.into(), marker, phase: "creating".into(), online: true, lock_wait_ms: Some(0), lock_held_ms: Some(0), timeline_id: Some(snap_tl), branch_lsn: None });
+            self.save()?;
+            let branch_lsn = protocol::branch_create(&self.ps_socket(), src_tl, snap_tl, target_lsn.unwrap_or(0))?;
+            let spaces = protocol::list_spaces(&self.ps_socket(), snap_tl, branch_lsn)?;
+            let frms = protocol::list_frms(&self.ps_socket(), snap_tl, branch_lsn)?;
+            storage::materialize_pageserver_dir(&self.datadir(source), &self.snapshot_path(name), &spaces, &frms, target_lsn.is_some(), self.identity.uid, self.identity.gid)?;
+            let snap = self.snapshots.get_mut(name).unwrap();
+            snap.branch_lsn = Some(branch_lsn);
+            snap.phase = "ready".into();
+            return self.save();
+        }
         let mut guard = server::BackupLock::acquire(&self.binaries, &self.runtime(source), &self.identity, &self.datadir(source), &marker)?;
         let held = Instant::now();
         let wait_ms = guard.wait_ms;
@@ -333,21 +369,46 @@ impl Lab {
             let snap_tl = self.snapshots[&snapshot_name].timeline_id.context("missing snapshot timeline_id")?;
             let branch_tl = self.next_timeline_id;
             self.next_timeline_id += 1;
-            self.instances.insert(name.into(), Instance { marker, phase: "cloning".into(), process: None, origin: Some(snapshot_name.clone()), timeline_id: Some(branch_tl) });
+            self.instances.insert(name.into(), Instance { marker, phase: "cloning".into(), process: None, origin: Some(snapshot_name.clone()), timeline_id: Some(branch_tl), replica: false });
             self.save()?;
             let branch_lsn = protocol::branch_create(&self.ps_socket(), snap_tl, branch_tl, 0)?;
             let spaces = protocol::list_spaces(&self.ps_socket(), branch_tl, branch_lsn)?;
             let frms = protocol::list_frms(&self.ps_socket(), branch_tl, branch_lsn)?;
             storage::materialize_pageserver_dir(&self.snapshot_path(&snapshot_name), &self.datadir(name), &spaces, &frms, target_lsn.is_some(), self.identity.uid, self.identity.gid)?;
             storage::create_dir(&self.runtime(name), 0o700)?;
-            server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, Some(&self.ps_socket()), Some(branch_tl))?;
+            server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, Some(&self.ps_socket()), Some(branch_tl), false)?;
         } else {
-            self.instances.insert(name.into(), Instance { marker, phase: "cloning".into(), process: None, origin: Some(snapshot_name.clone()), timeline_id: None });
+            self.instances.insert(name.into(), Instance { marker, phase: "cloning".into(), process: None, origin: Some(snapshot_name.clone()), timeline_id: None, replica: false });
             self.save()?;
             storage::snapshot(&self.snapshot_path(&snapshot_name), &self.datadir(name), false)?;
             storage::create_dir(&self.runtime(name), 0o700)?;
             server::configure(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity)?;
         }
+        self.instances.get_mut(name).unwrap().phase = "cloned".into();
+        self.save()?;
+        self.start(name)
+    }
+    fn replica_create(&mut self, name: &str, primary: &str) -> Result<()> {
+        self.verify_storage()?;
+        ensure!(self.pageserver, "replica create is only supported on the Pageserver backend");
+        ensure!(!self.instances.contains_key(name) && !self.datadir(name).exists() && !self.runtime(name).exists(), "instance {name} already exists");
+        let src_entry = self.instances.get(primary).context("unknown primary instance")?;
+        let src_tl = src_entry.timeline_id.context("missing primary timeline_id")?;
+        let marker = src_entry.marker.clone();
+        self.instances.insert(name.into(), Instance {
+            marker,
+            phase: "cloning".into(),
+            process: None,
+            origin: Some(primary.to_owned()),
+            timeline_id: Some(src_tl),
+            replica: true,
+        });
+        self.save()?;
+        let spaces = protocol::list_spaces(&self.ps_socket(), src_tl, 0)?;
+        let frms = protocol::list_frms(&self.ps_socket(), src_tl, 0)?;
+        storage::materialize_pageserver_dir(&self.datadir(primary), &self.datadir(name), &spaces, &frms, true, self.identity.uid, self.identity.gid)?;
+        storage::create_dir(&self.runtime(name), 0o700)?;
+        server::configure_with_ps(&self.binaries, &self.datadir(name), &self.runtime(name), &self.identity, Some(&self.ps_socket()), Some(src_tl), true)?;
         self.instances.get_mut(name).unwrap().phase = "cloned".into();
         self.save()?;
         self.start(name)
@@ -367,17 +428,21 @@ impl Lab {
         let mut instances = serde_json::Map::new();
         for (name, instance) in &self.instances {
             let alive = self.alive(name);
-            let max_lsn = if self.pageserver && self.phase == "ready" {
-                instance.timeline_id.and_then(|tl| protocol::timeline_info(&self.ps_socket(), tl).ok())
+            let (max_lsn, put_redo_records, put_page_calls) = if self.pageserver && self.phase == "ready" {
+                instance
+                    .timeline_id
+                    .and_then(|tl| protocol::timeline_stats(&self.ps_socket(), tl).ok())
+                    .map_or((None, None, None), |(l, r, p)| (Some(l), Some(r), Some(p)))
             } else {
-                None
+                (None, None, None)
             };
             instances.insert(name.clone(), serde_json::json!({
                 "phase": instance.phase, "running": alive.as_ref().ok(),
                 "process_error": alive.err().map(|e| format!("{e:#}")),
                 "pid": instance.process.as_ref().map(|p| p.pid), "datadir": self.datadir(name),
                 "socket": self.runtime(name).join("server.sock"), "origin": instance.origin,
-                "timeline_id": instance.timeline_id, "max_lsn": max_lsn,
+                "timeline_id": instance.timeline_id, "replica": instance.replica,
+                "max_lsn": max_lsn, "put_redo_records": put_redo_records, "put_page_calls": put_page_calls,
             }));
         }
         Ok(serde_json::json!({ "root": self.root, "phase": self.phase,
@@ -577,10 +642,10 @@ fn init(options: InitOptions<'_>) -> Result<()> {
             snapshots: BTreeMap::new(),
         };
         let ps_sock = state.ps_socket();
-        server::configure_with_ps(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity, Some(&ps_sock), Some(1))?;
+        server::configure_with_ps(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity, Some(&ps_sock), Some(1), false)?;
         server::initialize_with_ps(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity, Some(&ps_sock), Some(1))?;
         let marker = fresh_id()?;
-        state.instances.insert("main".into(), Instance { marker: marker.clone(), phase: "starting".into(), process: None, origin: None, timeline_id: Some(1) });
+        state.instances.insert("main".into(), Instance { marker: marker.clone(), phase: "starting".into(), process: None, origin: None, timeline_id: Some(1), replica: false });
         state.save()?;
         let process = server::start(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
         state.instances.get_mut("main").unwrap().process = Some(process);
@@ -621,7 +686,7 @@ fn init(options: InitOptions<'_>) -> Result<()> {
     server::configure(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
     server::initialize(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
     let marker = fresh_id()?;
-    state.instances.insert("main".into(), Instance { marker: marker.clone(), phase: "starting".into(), process: None, origin: None, timeline_id: None });
+    state.instances.insert("main".into(), Instance { marker: marker.clone(), phase: "starting".into(), process: None, origin: None, timeline_id: None, replica: false });
     state.phase = "ready".into();
     state.save()?;
     let process = server::start(&state.binaries, &state.datadir("main"), &state.runtime("main"), &state.identity)?;
@@ -647,6 +712,7 @@ fn execute(cli: Cli) -> Result<()> {
                 Action::Stop { name } => lab.state.stop(&name)?,
                 Action::Snapshot { name, from, online, lsn } => lab.state.capture(&name, &from, online, lsn)?,
                 Action::Branch { action: BranchAction::Create { name, from, online, lsn } } => lab.state.branch(&name, &from, online, lsn)?,
+                Action::Replica { action: ReplicaAction::Create { name, of } } => lab.state.replica_create(&name, &of)?,
                 Action::Sql { name, query } => {
                     ensure!(lab.state.alive(&name)?, "instance {name} is not running");
                     let out = server::sql(&lab.state.binaries, &lab.state.runtime(&name), &lab.state.identity, &query)?;
