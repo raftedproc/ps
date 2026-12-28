@@ -100,7 +100,7 @@ const WAL_REC_SPACE_META: u8 = 3;
 const WAL_REC_PUT_PAGE_DELTA: u8 = 4;
 const WAL_REC_FRM: u8 = 5;
 const WAL_REC_PUT_REDO_OPS: u8 = 6;
-const MAX_DELTA_DEPTH: u8 = 8;
+const MAX_DELTA_DEPTH: u8 = 64;
 
 fn normalize_rel_path(rel_path: &str) -> String {
     let trimmed = rel_path.trim_start_matches(['.', '/']);
