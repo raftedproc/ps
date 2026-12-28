@@ -3,8 +3,10 @@ mod protocol;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use protocol::{
-    FRM_META_HEADER_LEN, FrmSnapshot, PS_MAGIC, PsOpCode, PsRequestHeader, PsResponseHeader,
-    PsSpaceMetaPayload, PsStatus, REQ_HEADER_LEN, SPACE_META_LEN, SpaceSnapshot,
+    FRM_META_HEADER_LEN, FrmSnapshot, POLL_UPDATES_HEADER_LEN, PS_MAGIC, PS_PHYS_INIT_PAGE,
+    PS_PHYS_MEMMOVE, PS_PHYS_MEMSET, PS_PHYS_WRITE, PS_REDO_REC_OPS, PUT_REDO_HEADER_LEN,
+    PsOpCode, PsRedoPageRecord, PsRequestHeader, PsResponseHeader, PsSpaceMetaPayload, PsStatus,
+    REDO_PAGE_REC_HEADER_LEN, REQ_HEADER_LEN, SPACE_META_LEN, SpaceSnapshot,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -16,7 +18,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 #[derive(Parser, Debug)]
-#[command(name = "mdb_pageserver", version, about = "InnoDB Page Server for MariaDB branching (MVP-2)")]
+#[command(name = "mdb_pageserver", version, about = "InnoDB Page Server for MariaDB branching (MVP-2 & Aurora MVP-3)")]
 struct Cli {
     #[arg(long)]
     socket: PathBuf,
@@ -26,11 +28,18 @@ struct Cli {
     user: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliceKind {
+    FullImage,
+    ByteDelta,
+    RedoOps,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PageSlice {
     wal_offset: u64,
     len: u32,
-    is_delta: bool,
+    kind: SliceKind,
     chain_depth: u8,
 }
 
@@ -43,6 +52,13 @@ struct Timeline {
     pages: BTreeMap<(u32, u32), BTreeMap<u64, PageSlice>>,
     space_meta: BTreeMap<u32, BTreeMap<u64, PsSpaceMetaPayload>>,
     frm_meta: BTreeMap<String, BTreeMap<u64, FrmSnapshot>>,
+    max_trx_id: u64,
+    up_limit_id: u64,
+    active_trx_ids: Vec<u64>,
+    invalidation_log: BTreeMap<u64, Vec<(u32, u32)>>,
+    replica_leases: BTreeMap<u32, u64>,
+    put_redo_records: u64,
+    put_page_calls: u64,
 }
 
 impl Timeline {
@@ -55,6 +71,13 @@ impl Timeline {
             pages: BTreeMap::new(),
             space_meta: BTreeMap::new(),
             frm_meta: BTreeMap::new(),
+            max_trx_id: 0,
+            up_limit_id: 0,
+            active_trx_ids: Vec::new(),
+            invalidation_log: BTreeMap::new(),
+            replica_leases: BTreeMap::new(),
+            put_redo_records: 0,
+            put_page_calls: 0,
         }
     }
 }
@@ -76,6 +99,7 @@ const WAL_REC_BRANCH: u8 = 2;
 const WAL_REC_SPACE_META: u8 = 3;
 const WAL_REC_PUT_PAGE_DELTA: u8 = 4;
 const WAL_REC_FRM: u8 = 5;
+const WAL_REC_PUT_REDO_OPS: u8 = 6;
 const MAX_DELTA_DEPTH: u8 = 8;
 
 fn normalize_rel_path(rel_path: &str) -> String {
@@ -143,6 +167,71 @@ fn apply_page_delta(base: &mut Vec<u8>, delta: &[u8]) -> Result<()> {
         );
         base[start..start + len].copy_from_slice(&delta[off..off + len]);
         off += len;
+    }
+    Ok(())
+}
+
+fn apply_redo_ops(
+    base: &mut Vec<u8>,
+    space_id: u32,
+    page_no: u32,
+    ops: &[u8],
+) -> Result<()> {
+    if base.is_empty() {
+        base.resize(16384, 0);
+    }
+    let mut off = 0usize;
+    while off < ops.len() {
+        let op = ops[off];
+        off += 1;
+        match op {
+            PS_PHYS_INIT_PAGE => {
+                ensure!(off + 4 <= ops.len(), "truncated INIT_PAGE op");
+                let page_sz = u32::from_le_bytes(ops[off..off + 4].try_into().unwrap()) as usize;
+                off += 4;
+                base.clear();
+                base.resize(page_sz, 0);
+                if page_sz >= 38 {
+                    base[4..8].copy_from_slice(&page_no.to_be_bytes());
+                    base[8..16].fill(0xFF);
+                    base[34..38].copy_from_slice(&space_id.to_be_bytes());
+                }
+            }
+            PS_PHYS_WRITE => {
+                ensure!(off + 4 <= ops.len(), "truncated WRITE op header");
+                let start = u16::from_le_bytes(ops[off..off + 2].try_into().unwrap()) as usize;
+                let len = u16::from_le_bytes(ops[off + 2..off + 4].try_into().unwrap()) as usize;
+                off += 4;
+                ensure!(
+                    off + len <= ops.len() && start + len <= base.len(),
+                    "corrupted WRITE op bounds"
+                );
+                base[start..start + len].copy_from_slice(&ops[off..off + len]);
+                off += len;
+            }
+            PS_PHYS_MEMSET => {
+                ensure!(off + 5 <= ops.len(), "truncated MEMSET op header");
+                let start = u16::from_le_bytes(ops[off..off + 2].try_into().unwrap()) as usize;
+                let len = u16::from_le_bytes(ops[off + 2..off + 4].try_into().unwrap()) as usize;
+                let val = ops[off + 4];
+                off += 5;
+                ensure!(start + len <= base.len(), "corrupted MEMSET op bounds");
+                base[start..start + len].fill(val);
+            }
+            PS_PHYS_MEMMOVE => {
+                ensure!(off + 6 <= ops.len(), "truncated MEMMOVE op header");
+                let dst = u16::from_le_bytes(ops[off..off + 2].try_into().unwrap()) as usize;
+                let src = u16::from_le_bytes(ops[off + 2..off + 4].try_into().unwrap()) as usize;
+                let len = u16::from_le_bytes(ops[off + 4..off + 6].try_into().unwrap()) as usize;
+                off += 6;
+                ensure!(
+                    dst + len <= base.len() && src + len <= base.len(),
+                    "corrupted MEMMOVE op bounds"
+                );
+                base.copy_within(src..src + len, dst);
+            }
+            other => bail!("unknown physical redo opcode 0x{other:02x}"),
+        }
     }
     Ok(())
 }
@@ -216,8 +305,12 @@ impl PageStore {
             let rec_type = hdr[4];
             pos += 5;
             match rec_type {
-                WAL_REC_PUT_PAGE | WAL_REC_PUT_PAGE_DELTA => {
-                    let is_delta = rec_type == WAL_REC_PUT_PAGE_DELTA;
+                WAL_REC_PUT_PAGE | WAL_REC_PUT_PAGE_DELTA | WAL_REC_PUT_REDO_OPS => {
+                    let kind = match rec_type {
+                        WAL_REC_PUT_PAGE => SliceKind::FullImage,
+                        WAL_REC_PUT_PAGE_DELTA => SliceKind::ByteDelta,
+                        _ => SliceKind::RedoOps,
+                    };
                     let mut meta = [0u8; 28];
                     file.read_exact(&mut meta).context("read WAL PUT_PAGE meta")?;
                     pos += 28;
@@ -238,7 +331,7 @@ impl PageStore {
                         lsn,
                         payload_offset,
                         len,
-                        is_delta,
+                        kind,
                     )?;
                 }
                 WAL_REC_BRANCH => {
@@ -301,19 +394,28 @@ impl PageStore {
         lsn: u64,
         wal_offset: u64,
         len: u32,
-        is_delta: bool,
+        kind: SliceKind,
     ) -> Result<u64> {
         let tl = timelines
             .get_mut(&timeline_id)
             .with_context(|| format!("unknown timeline {timeline_id}"))?;
         let eff_lsn = if lsn == 0 { tl.max_lsn.max(1) } else { lsn };
         tl.max_lsn = tl.max_lsn.max(eff_lsn);
+        if kind == SliceKind::RedoOps {
+            tl.put_redo_records += 1;
+        } else {
+            tl.put_page_calls += 1;
+        }
+        tl.invalidation_log
+            .entry(eff_lsn)
+            .or_default()
+            .push((space_id, page_no));
         let versions = tl.pages.entry((space_id, page_no)).or_default();
         let prev_depth = versions
             .range(..eff_lsn)
             .next_back()
             .map_or(0, |(_, s)| s.chain_depth);
-        let chain_depth = if is_delta {
+        let chain_depth = if kind != SliceKind::FullImage {
             prev_depth.saturating_add(1)
         } else {
             0
@@ -323,7 +425,7 @@ impl PageStore {
             PageSlice {
                 wal_offset,
                 len,
-                is_delta,
+                kind,
                 chain_depth,
             },
         );
@@ -455,8 +557,8 @@ impl PageStore {
                         top_lsn = ver_lsn;
                     }
                     chain_slices.push(slice);
-                    if !slice.is_delta {
-                        return self.materialize_slice_chain(top_lsn, &chain_slices);
+                    if slice.kind == SliceKind::FullImage {
+                        return self.materialize_slice_chain(space_id, page_no, top_lsn, &chain_slices);
                     }
                 }
             }
@@ -470,21 +572,29 @@ impl PageStore {
         if chain_slices.is_empty() {
             return Ok(None);
         }
-        self.materialize_slice_chain(top_lsn, &chain_slices)
+        self.materialize_slice_chain(space_id, page_no, top_lsn, &chain_slices)
     }
 
     fn materialize_slice_chain(
         &self,
+        space_id: u32,
+        page_no: u32,
         top_lsn: u64,
         chain_slices: &[PageSlice],
     ) -> Result<Option<(u64, Vec<u8>)>> {
         let mut page = Vec::new();
         for slice in chain_slices.iter().rev() {
             let raw = self.read_slice(*slice)?;
-            if slice.is_delta {
-                apply_page_delta(&mut page, &raw)?;
-            } else {
-                page = raw;
+            match slice.kind {
+                SliceKind::FullImage => {
+                    page = raw;
+                }
+                SliceKind::ByteDelta => {
+                    apply_page_delta(&mut page, &raw)?;
+                }
+                SliceKind::RedoOps => {
+                    apply_redo_ops(&mut page, space_id, page_no, &raw)?;
+                }
             }
         }
         Ok(Some((top_lsn, page)))
@@ -560,8 +670,169 @@ impl PageStore {
             eff_lsn,
             wal_offset,
             payload_len,
-            is_delta,
+            if is_delta { SliceKind::ByteDelta } else { SliceKind::FullImage },
         )
+    }
+
+    fn put_redo(
+        &self,
+        timeline_id: u64,
+        cpl_lsn: u64,
+        max_trx_id: u64,
+        up_limit_id: u64,
+        active_trx_ids: Vec<u64>,
+        records: Vec<PsRedoPageRecord>,
+    ) -> Result<(u64, u64)> {
+        let mut staged_slices = Vec::with_capacity(records.len());
+        let mut pre_materialized: Vec<Option<Vec<u8>>> = vec![None; records.len()];
+        {
+            let timelines = self.timelines.read().unwrap();
+            if let Some(tl) = timelines.get(&timeline_id) {
+                for (idx, rec) in records.iter().enumerate() {
+                    if rec.rec_kind == PS_REDO_REC_OPS {
+                        let depth = tl
+                            .pages
+                            .get(&(rec.space_id, rec.page_no))
+                            .and_then(|v| v.range(..=rec.lsn).next_back())
+                            .map_or(0, |(_, s)| s.chain_depth);
+                        if depth >= MAX_DELTA_DEPTH {
+                            if let Ok(Some((_, mut base))) = self.reconstruct_from_map(
+                                &timelines,
+                                timeline_id,
+                                rec.space_id,
+                                rec.page_no,
+                                rec.lsn.saturating_sub(1),
+                            ) {
+                                if apply_redo_ops(&mut base, rec.space_id, rec.page_no, &rec.data).is_ok() {
+                                    pre_materialized[idx] = Some(base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut w = self.wal_writer.lock().unwrap();
+            for (idx, rec) in records.iter().enumerate() {
+                let (rec_type, kind, payload_ref): (u8, SliceKind, &[u8]) =
+                    if let Some(ref full) = pre_materialized[idx] {
+                        (WAL_REC_PUT_PAGE, SliceKind::FullImage, full.as_slice())
+                    } else if rec.rec_kind == PS_REDO_REC_OPS {
+                        (WAL_REC_PUT_REDO_OPS, SliceKind::RedoOps, rec.data.as_slice())
+                    } else {
+                        (WAL_REC_PUT_PAGE, SliceKind::FullImage, rec.data.as_slice())
+                    };
+                let payload_len = payload_ref.len() as u32;
+                let mut hdr = [0u8; 5 + 28];
+                hdr[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
+                hdr[4] = rec_type;
+                hdr[5..13].copy_from_slice(&timeline_id.to_le_bytes());
+                hdr[13..17].copy_from_slice(&rec.space_id.to_le_bytes());
+                hdr[17..21].copy_from_slice(&rec.page_no.to_le_bytes());
+                hdr[21..29].copy_from_slice(&rec.lsn.to_le_bytes());
+                hdr[29..33].copy_from_slice(&payload_len.to_le_bytes());
+                w.writer.write_all(&hdr)?;
+                let data_off = w.pos + 33;
+                w.writer.write_all(payload_ref)?;
+                w.pos += 33 + u64::from(payload_len);
+                staged_slices.push((
+                    rec.space_id,
+                    rec.page_no,
+                    rec.lsn,
+                    data_off,
+                    payload_len,
+                    kind,
+                    rec.rec_kind == PS_REDO_REC_OPS,
+                ));
+            }
+            w.writer.flush()?;
+        }
+
+        let mut timelines = self.timelines.write().unwrap();
+        for (space_id, page_no, lsn, wal_offset, len, kind, was_redo_op) in staged_slices {
+            Self::apply_put_page_slice(
+                &mut timelines,
+                timeline_id,
+                space_id,
+                page_no,
+                lsn,
+                wal_offset,
+                len,
+                kind,
+            )?;
+            if was_redo_op && kind == SliceKind::FullImage {
+                if let Some(tl) = timelines.get_mut(&timeline_id) {
+                    tl.put_page_calls = tl.put_page_calls.saturating_sub(1);
+                    tl.put_redo_records += 1;
+                }
+            }
+        }
+        let tl = timelines
+            .get_mut(&timeline_id)
+            .with_context(|| format!("unknown timeline {timeline_id}"))?;
+        if cpl_lsn > 0 {
+            tl.max_lsn = tl.max_lsn.max(cpl_lsn);
+        }
+        if max_trx_id > 0 {
+            tl.max_trx_id = max_trx_id;
+        }
+        if up_limit_id > 0 {
+            tl.up_limit_id = up_limit_id;
+        }
+        tl.active_trx_ids = active_trx_ids;
+        let min_replica_trx = tl
+            .replica_leases
+            .values()
+            .copied()
+            .filter(|&v| v > 0)
+            .min()
+            .unwrap_or(0);
+        Ok((tl.max_lsn, min_replica_trx))
+    }
+
+    fn poll_updates(
+        &self,
+        timeline_id: u64,
+        replica_id: u32,
+        since_lsn: u64,
+        oldest_view_trx_id: u64,
+    ) -> Result<(u64, u64, u64, Vec<u64>, Vec<(u32, u32)>)> {
+        let mut timelines = self.timelines.write().unwrap();
+        let tl = timelines
+            .get_mut(&timeline_id)
+            .with_context(|| format!("unknown timeline {timeline_id}"))?;
+        if replica_id > 0 {
+            if oldest_view_trx_id > 0 {
+                tl.replica_leases.insert(replica_id, oldest_view_trx_id);
+            } else {
+                tl.replica_leases.remove(&replica_id);
+            }
+        }
+        let mut uniq_pages = BTreeSet::new();
+        for (_, pages) in tl
+            .invalidation_log
+            .range((std::ops::Bound::Excluded(since_lsn), std::ops::Bound::Unbounded))
+        {
+            for &(sid, pno) in pages {
+                uniq_pages.insert((sid, pno));
+            }
+        }
+        Ok((
+            tl.max_lsn,
+            tl.max_trx_id,
+            tl.up_limit_id,
+            tl.active_trx_ids.clone(),
+            uniq_pages.into_iter().collect(),
+        ))
+    }
+
+    fn timeline_stats(&self, timeline_id: u64) -> Result<(u64, u64, u64)> {
+        let timelines = self.timelines.read().unwrap();
+        let tl = timelines
+            .get(&timeline_id)
+            .with_context(|| format!("unknown timeline {timeline_id}"))?;
+        Ok((tl.max_lsn, tl.put_redo_records, tl.put_page_calls))
     }
 
     fn space_meta(
@@ -666,7 +937,7 @@ impl PageStore {
             let mut items = Vec::new();
             for (&(space_id, page_no), versions) in &tl.pages {
                 if let Some((&latest_lsn, &latest_slice)) = versions.iter().next_back() {
-                    if latest_slice.is_delta {
+                    if latest_slice.kind != SliceKind::FullImage {
                         if let Some((_, full_bytes)) =
                             self.reconstruct_from_map(&timelines, timeline_id, space_id, page_no, latest_lsn)?
                         {
@@ -705,7 +976,7 @@ impl PageStore {
                         PageSlice {
                             wal_offset,
                             len: payload_len,
-                            is_delta: false,
+                            kind: SliceKind::FullImage,
                             chain_depth: 0,
                         },
                     );
@@ -958,14 +1229,31 @@ fn handle_client(mut stream: UnixStream, store: Arc<PageStore>) -> Result<()> {
                 }
             }
             PsOpCode::TimelineInfo => {
-                match store.timeline_info(req.timeline_id) {
-                    Ok(max_lsn) => {
-                        let resp = PsResponseHeader::new(PsStatus::Ok, max_lsn, 0);
-                        stream.write_all(&resp.to_bytes())?;
+                if req.page_no == 1 {
+                    match store.timeline_stats(req.timeline_id) {
+                        Ok((max_lsn, redo_cnt, page_cnt)) => {
+                            let mut payload = [0u8; 16];
+                            payload[0..8].copy_from_slice(&redo_cnt.to_le_bytes());
+                            payload[8..16].copy_from_slice(&page_cnt.to_le_bytes());
+                            let resp = PsResponseHeader::new(PsStatus::Ok, max_lsn, 16);
+                            stream.write_all(&resp.to_bytes())?;
+                            stream.write_all(&payload)?;
+                        }
+                        Err(_) => {
+                            let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
+                            stream.write_all(&resp.to_bytes())?;
+                        }
                     }
-                    Err(_) => {
-                        let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
-                        stream.write_all(&resp.to_bytes())?;
+                } else {
+                    match store.timeline_info(req.timeline_id) {
+                        Ok(max_lsn) => {
+                            let resp = PsResponseHeader::new(PsStatus::Ok, max_lsn, 0);
+                            stream.write_all(&resp.to_bytes())?;
+                        }
+                        Err(_) => {
+                            let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
+                            stream.write_all(&resp.to_bytes())?;
+                        }
                     }
                 }
             }
@@ -1056,6 +1344,103 @@ fn handle_client(mut stream: UnixStream, store: Arc<PageStore>) -> Result<()> {
                     }
                     Err(err) => {
                         eprintln!("mdb_pageserver COMPACT error: {err:#}");
+                        let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
+                        stream.write_all(&resp.to_bytes())?;
+                    }
+                }
+            }
+            PsOpCode::PutRedo => {
+                ensure!(
+                    (req.payload_len as usize) >= PUT_REDO_HEADER_LEN,
+                    "invalid PUT_REDO payload length {}",
+                    req.payload_len
+                );
+                let mut payload = vec![0u8; req.payload_len as usize];
+                stream.read_exact(&mut payload).context("read PUT_REDO payload")?;
+                let max_trx_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let up_limit_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let n_active = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                let n_recs = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
+                let mut off = PUT_REDO_HEADER_LEN;
+                ensure!(off + n_active * 8 <= payload.len(), "truncated PUT_REDO active_trx_ids");
+                let mut active_trx_ids = Vec::with_capacity(n_active);
+                for _ in 0..n_active {
+                    active_trx_ids.push(u64::from_le_bytes(payload[off..off + 8].try_into().unwrap()));
+                    off += 8;
+                }
+                let mut records = Vec::with_capacity(n_recs);
+                for _ in 0..n_recs {
+                    ensure!(
+                        off + REDO_PAGE_REC_HEADER_LEN <= payload.len(),
+                        "truncated PsRedoPageRecordHeader"
+                    );
+                    let hdr_bytes: &[u8; REDO_PAGE_REC_HEADER_LEN] =
+                        payload[off..off + REDO_PAGE_REC_HEADER_LEN].try_into().unwrap();
+                    let (space_id, page_no, lsn, rec_kind, data_len) =
+                        PsRedoPageRecord::decode_header(hdr_bytes);
+                    off += REDO_PAGE_REC_HEADER_LEN;
+                    let dlen = data_len as usize;
+                    ensure!(off + dlen <= payload.len(), "truncated PsRedoPageRecord data");
+                    let data = payload[off..off + dlen].to_vec();
+                    off += dlen;
+                    records.push(PsRedoPageRecord {
+                        space_id,
+                        page_no,
+                        lsn,
+                        rec_kind,
+                        data,
+                    });
+                }
+                match store.put_redo(
+                    req.timeline_id,
+                    req.lsn,
+                    max_trx_id,
+                    up_limit_id,
+                    active_trx_ids,
+                    records,
+                ) {
+                    Ok((lsn, min_replica_trx)) => {
+                        let resp = PsResponseHeader::new(PsStatus::Ok, lsn, 8);
+                        stream.write_all(&resp.to_bytes())?;
+                        stream.write_all(&min_replica_trx.to_le_bytes())?;
+                    }
+                    Err(err) => {
+                        eprintln!("mdb_pageserver PUT_REDO error: {err:#}");
+                        let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
+                        stream.write_all(&resp.to_bytes())?;
+                    }
+                }
+            }
+            PsOpCode::PollUpdates => {
+                let mut oldest_trx = 0u64;
+                if req.payload_len >= 8 {
+                    let mut buf = vec![0u8; req.payload_len as usize];
+                    stream.read_exact(&mut buf).context("read POLL_UPDATES payload")?;
+                    oldest_trx = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                }
+                match store.poll_updates(req.timeline_id, req.page_no, req.lsn, oldest_trx) {
+                    Ok((cpl_lsn, max_trx_id, up_limit_id, active_trx_ids, inv_pages)) => {
+                        let mut out = Vec::with_capacity(
+                            POLL_UPDATES_HEADER_LEN + active_trx_ids.len() * 8 + inv_pages.len() * 8,
+                        );
+                        out.extend_from_slice(&cpl_lsn.to_le_bytes());
+                        out.extend_from_slice(&max_trx_id.to_le_bytes());
+                        out.extend_from_slice(&up_limit_id.to_le_bytes());
+                        out.extend_from_slice(&(active_trx_ids.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&(inv_pages.len() as u32).to_le_bytes());
+                        for tid in active_trx_ids {
+                            out.extend_from_slice(&tid.to_le_bytes());
+                        }
+                        for (sid, pno) in inv_pages {
+                            out.extend_from_slice(&sid.to_le_bytes());
+                            out.extend_from_slice(&pno.to_le_bytes());
+                        }
+                        let resp = PsResponseHeader::new(PsStatus::Ok, cpl_lsn, out.len() as u32);
+                        stream.write_all(&resp.to_bytes())?;
+                        stream.write_all(&out)?;
+                    }
+                    Err(err) => {
+                        eprintln!("mdb_pageserver POLL_UPDATES error: {err:#}");
                         let resp = PsResponseHeader::new(PsStatus::Error, 0, 0);
                         stream.write_all(&resp.to_bytes())?;
                     }
@@ -1311,5 +1696,84 @@ mod tests {
         assert_eq!(branch_page, mod_page_1);
         let (_, head_page) = get_page(&srv.socket, 1, 7, 1, u64::MAX).unwrap().unwrap();
         assert_eq!(head_page, mod_page_2);
+    }
+
+    #[test]
+    fn aurora_redo_applier_and_replica_poll_updates() {
+        use protocol::{poll_updates, put_redo, timeline_stats};
+
+        let srv = TestServer::new("aurora-redo");
+        srv.spawn().unwrap();
+
+        // Batch 1 (LSN 500): INIT_PAGE + WRITE + MEMSET on (space=9, page=3)
+        let mut ops1 = Vec::new();
+        ops1.push(PS_PHYS_INIT_PAGE);
+        ops1.extend_from_slice(&16384u32.to_le_bytes());
+        ops1.push(PS_PHYS_WRITE);
+        ops1.extend_from_slice(&100u16.to_le_bytes());
+        ops1.extend_from_slice(&12u16.to_le_bytes());
+        ops1.extend_from_slice(b"aurora-row-1");
+        ops1.push(PS_PHYS_MEMSET);
+        ops1.extend_from_slice(&200u16.to_le_bytes());
+        ops1.extend_from_slice(&16u16.to_le_bytes());
+        ops1.push(0x7F);
+
+        let rec1 = PsRedoPageRecord {
+            space_id: 9,
+            page_no: 3,
+            lsn: 500,
+            rec_kind: PS_REDO_REC_OPS,
+            data: ops1,
+        };
+        let (lsn1, min_trx1) = put_redo(&srv.socket, 1, 500, 42, 40, &[40, 41], &[rec1]).unwrap();
+        assert_eq!(lsn1, 500);
+        assert_eq!(min_trx1, 0);
+
+        // Batch 2 (LSN 600): MEMMOVE + WRITE on (space=9, page=3)
+        let mut ops2 = Vec::new();
+        ops2.push(PS_PHYS_MEMMOVE);
+        ops2.extend_from_slice(&300u16.to_le_bytes()); // dst
+        ops2.extend_from_slice(&100u16.to_le_bytes()); // src
+        ops2.extend_from_slice(&12u16.to_le_bytes());  // len
+        ops2.push(PS_PHYS_WRITE);
+        ops2.extend_from_slice(&100u16.to_le_bytes());
+        ops2.extend_from_slice(&12u16.to_le_bytes());
+        ops2.extend_from_slice(b"aurora-row-2");
+
+        let rec2 = PsRedoPageRecord {
+            space_id: 9,
+            page_no: 3,
+            lsn: 600,
+            rec_kind: PS_REDO_REC_OPS,
+            data: ops2,
+        };
+        put_redo(&srv.socket, 1, 600, 45, 44, &[44], &[rec2]).unwrap();
+
+        // Verify PITR reconstruction at LSN 500 vs LSN 600
+        let (_, page_500) = get_page(&srv.socket, 1, 9, 3, 500).unwrap().unwrap();
+        assert_eq!(&page_500[4..8], &3u32.to_be_bytes());
+        assert_eq!(&page_500[34..38], &9u32.to_be_bytes());
+        assert_eq!(&page_500[100..112], b"aurora-row-1");
+        assert!(page_500[200..216].iter().all(|&b| b == 0x7F));
+
+        let (_, page_600) = get_page(&srv.socket, 1, 9, 3, 600).unwrap().unwrap();
+        assert_eq!(&page_600[100..112], b"aurora-row-2");
+        assert_eq!(&page_600[300..312], b"aurora-row-1");
+
+        // Verify Read Replica poll_updates and Undo Retention Lease feedback
+        let poll = poll_updates(&srv.socket, 1, 1, 0, 38).unwrap();
+        assert_eq!(poll.cpl_lsn, 600);
+        assert_eq!(poll.max_trx_id, 45);
+        assert_eq!(poll.up_limit_id, 44);
+        assert_eq!(poll.active_trx_ids, vec![44]);
+        assert_eq!(poll.invalidated_pages, vec![(9, 3)]);
+
+        let (_, min_trx2) = put_redo(&srv.socket, 1, 610, 46, 46, &[], &[]).unwrap();
+        assert_eq!(min_trx2, 38);
+
+        let (max_lsn, redo_cnt, page_cnt) = timeline_stats(&srv.socket, 1).unwrap();
+        assert_eq!(max_lsn, 610);
+        assert_eq!(redo_cnt, 2);
+        assert_eq!(page_cnt, 0);
     }
 }

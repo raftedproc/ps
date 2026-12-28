@@ -12,6 +12,17 @@ pub const RESP_HEADER_LEN: usize = 20;
 pub const SPACE_META_LEN: usize = 265;
 pub const SPACE_LIST_ENTRY_LEN: usize = 276;
 pub const FRM_META_HEADER_LEN: usize = 261;
+pub const PUT_REDO_HEADER_LEN: usize = 24;
+pub const REDO_PAGE_REC_HEADER_LEN: usize = 24;
+pub const POLL_UPDATES_HEADER_LEN: usize = 32;
+
+pub const PS_REDO_REC_FULL_INIT: u8 = 0;
+pub const PS_REDO_REC_OPS: u8 = 1;
+
+pub const PS_PHYS_INIT_PAGE: u8 = 0x10;
+pub const PS_PHYS_WRITE: u8 = 0x30;
+pub const PS_PHYS_MEMSET: u8 = 0x40;
+pub const PS_PHYS_MEMMOVE: u8 = 0x50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -26,6 +37,8 @@ pub enum PsOpCode {
     PutFrm = 8,
     ListFrms = 9,
     Compact = 10,
+    PutRedo = 11,
+    PollUpdates = 12,
 }
 
 impl PsOpCode {
@@ -41,6 +54,8 @@ impl PsOpCode {
             8 => Ok(Self::PutFrm),
             9 => Ok(Self::ListFrms),
             10 => Ok(Self::Compact),
+            11 => Ok(Self::PutRedo),
+            12 => Ok(Self::PollUpdates),
             other => bail!("unknown pageserver opcode {other}"),
         }
     }
@@ -485,4 +500,145 @@ pub fn compact(socket: &Path, timeline_id: u64) -> Result<u64> {
     let (resp, _) = read_response(&mut stream)?;
     ensure!(PsStatus::from_u8(resp.status)? == PsStatus::Ok, "compact failed with status {}", resp.status);
     Ok(resp.lsn)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsRedoPageRecord {
+    pub space_id: u32,
+    pub page_no: u32,
+    pub lsn: u64,
+    pub rec_kind: u8,
+    pub data: Vec<u8>,
+}
+
+impl PsRedoPageRecord {
+    pub fn encode_header(&self) -> [u8; REDO_PAGE_REC_HEADER_LEN] {
+        let mut buf = [0u8; REDO_PAGE_REC_HEADER_LEN];
+        buf[0..4].copy_from_slice(&self.space_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.page_no.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.lsn.to_le_bytes());
+        buf[16] = self.rec_kind;
+        buf[20..24].copy_from_slice(&(self.data.len() as u32).to_le_bytes());
+        buf
+    }
+
+    pub fn decode_header(buf: &[u8; REDO_PAGE_REC_HEADER_LEN]) -> (u32, u32, u64, u8, u32) {
+        let space_id = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let page_no = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let lsn = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let rec_kind = buf[16];
+        let data_len = u32::from_le_bytes(buf[20..24].try_into().unwrap());
+        (space_id, page_no, lsn, rec_kind, data_len)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsPollUpdatesResult {
+    pub cpl_lsn: u64,
+    pub max_trx_id: u64,
+    pub up_limit_id: u64,
+    pub active_trx_ids: Vec<u64>,
+    pub invalidated_pages: Vec<(u32, u32)>,
+}
+
+pub fn put_redo(
+    socket: &Path,
+    timeline_id: u64,
+    cpl_lsn: u64,
+    max_trx_id: u64,
+    up_limit_id: u64,
+    active_trx_ids: &[u64],
+    records: &[PsRedoPageRecord],
+) -> Result<(u64, u64)> {
+    let mut stream = connect(socket)?;
+    let mut payload = Vec::new();
+    let mut hdr = [0u8; PUT_REDO_HEADER_LEN];
+    hdr[0..8].copy_from_slice(&max_trx_id.to_le_bytes());
+    hdr[8..16].copy_from_slice(&up_limit_id.to_le_bytes());
+    hdr[16..20].copy_from_slice(&(active_trx_ids.len() as u32).to_le_bytes());
+    hdr[20..24].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&hdr);
+    for &tid in active_trx_ids {
+        payload.extend_from_slice(&tid.to_le_bytes());
+    }
+    for rec in records {
+        payload.extend_from_slice(&rec.encode_header());
+        payload.extend_from_slice(&rec.data);
+    }
+
+    let mut req = PsRequestHeader::new(PsOpCode::PutRedo, timeline_id);
+    req.lsn = cpl_lsn;
+    req.payload_len = payload.len() as u32;
+    stream.write_all(&req.to_bytes())?;
+    stream.write_all(&payload)?;
+    let (resp, resp_payload) = read_response(&mut stream)?;
+    ensure!(PsStatus::from_u8(resp.status)? == PsStatus::Ok, "put_redo failed with status {}", resp.status);
+    let min_replica_trx = if resp_payload.len() >= 8 {
+        u64::from_le_bytes(resp_payload[0..8].try_into().unwrap())
+    } else {
+        0
+    };
+    Ok((resp.lsn, min_replica_trx))
+}
+
+pub fn poll_updates(
+    socket: &Path,
+    timeline_id: u64,
+    replica_id: u32,
+    since_lsn: u64,
+    oldest_view_trx_id: u64,
+) -> Result<PsPollUpdatesResult> {
+    let mut stream = connect(socket)?;
+    let mut req = PsRequestHeader::new(PsOpCode::PollUpdates, timeline_id);
+    req.page_no = replica_id;
+    req.lsn = since_lsn;
+    req.payload_len = 8;
+    stream.write_all(&req.to_bytes())?;
+    stream.write_all(&oldest_view_trx_id.to_le_bytes())?;
+    let (resp, payload) = read_response(&mut stream)?;
+    ensure!(PsStatus::from_u8(resp.status)? == PsStatus::Ok, "poll_updates failed with status {}", resp.status);
+    ensure!(payload.len() >= POLL_UPDATES_HEADER_LEN, "truncated poll_updates payload");
+    let cpl_lsn = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+    let max_trx_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+    let up_limit_id = u64::from_le_bytes(payload[16..24].try_into().unwrap());
+    let n_active = u32::from_le_bytes(payload[24..28].try_into().unwrap()) as usize;
+    let n_inv = u32::from_le_bytes(payload[28..32].try_into().unwrap()) as usize;
+    let expected = POLL_UPDATES_HEADER_LEN + n_active * 8 + n_inv * 8;
+    ensure!(payload.len() >= expected, "truncated poll_updates arrays");
+    let mut off = POLL_UPDATES_HEADER_LEN;
+    let mut active_trx_ids = Vec::with_capacity(n_active);
+    for _ in 0..n_active {
+        active_trx_ids.push(u64::from_le_bytes(payload[off..off + 8].try_into().unwrap()));
+        off += 8;
+    }
+    let mut invalidated_pages = Vec::with_capacity(n_inv);
+    for _ in 0..n_inv {
+        let sid = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
+        let pno = u32::from_le_bytes(payload[off + 4..off + 8].try_into().unwrap());
+        invalidated_pages.push((sid, pno));
+        off += 8;
+    }
+    Ok(PsPollUpdatesResult {
+        cpl_lsn,
+        max_trx_id,
+        up_limit_id,
+        active_trx_ids,
+        invalidated_pages,
+    })
+}
+
+pub fn timeline_stats(socket: &Path, timeline_id: u64) -> Result<(u64, u64, u64)> {
+    let mut stream = connect(socket)?;
+    let mut req = PsRequestHeader::new(PsOpCode::TimelineInfo, timeline_id);
+    req.page_no = 1;
+    stream.write_all(&req.to_bytes())?;
+    let (resp, payload) = read_response(&mut stream)?;
+    ensure!(PsStatus::from_u8(resp.status)? == PsStatus::Ok, "timeline_stats failed with status {}", resp.status);
+    if payload.len() >= 16 {
+        let redo_cnt = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+        let page_cnt = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+        Ok((resp.lsn, redo_cnt, page_cnt))
+    } else {
+        Ok((resp.lsn, 0, 0))
+    }
 }
