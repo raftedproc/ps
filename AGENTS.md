@@ -57,3 +57,12 @@ Btrfs snapshots are not backups. Monitor both outer filesystem space and inner B
   - `export PATH="/root/.cargo/bin:$PATH" && RUSTFLAGS='-D warnings' cargo test --locked`
   - `export PATH="/root/.cargo/bin:$PATH" && cargo test --locked --test pageserver -- --ignored --nocapture`
   - `export PATH="/root/.cargo/bin:$PATH" && cargo test --locked --test aurora -- --ignored --nocapture`
+
+### Commit ACK and profiling notes (2026-12-29)
+
+- `trx_t::commit_in_memory()` in `storage/innobase/trx/trx0trx.cc` must respect `flush_log_later`: the deferred commit is submitted by `trx_flush_log_if_needed()` from `trx_commit_complete_for_mysql()`, rather than doing an additional synchronous Pageserver RPC inside ordered commit.
+- `ps_mark_page_dirty()` in `storage/innobase/os/ps0client.cc` retains a buffer fix. `ps_flush_redo_up_to()` takes the page update latch while copying, then releases the fix. This excludes X/SX modifiers without blocking S-latched readers; an unpinned live-frame pointer is not a stable page snapshot.
+- Shadow storage is bounded independently of buffer-pool size: for ordinary 16 KiB pages the per-shard limit is 8 MiB, 512 MiB across 64 shards, excluding allocator/map overhead. This is a shadow-cache limit, not a hard process RSS or outgoing-batch limit.
+- A failed redo submission is fatal: detached frames and advanced shadow bases cannot safely be discarded while completing pending client operations.
+- `PageStore::put_redo()` in `src/pageserver.rs` still acknowledges after `BufWriter::flush()`, **not** `sync_data()`. SQL `innodb_flush_log_at_trx_commit=1` does not give the same host/power-failure guarantee as local InnoDB in this mode.
+- Profiles, repeat-level results, ACK delay/error injection and clean-restart validation are documented in `aurora_design/AURORA_OLTP_PROFILE_2026_12_29.md`. The Aurora live test includes SIGKILL; obtain specific approval before running it.
